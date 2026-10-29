@@ -1,0 +1,43 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# C extensions
+*.so
+*.pyd
+
+# Virtual Environments
+.venv/
+venv/
+env/
+ENV/
+
+# Environment and Secrets
+.env
+.env.local
+
+# Database and SQLite
+*.db
+*.sqlite3
+data/*.db
+data/*.sqlite3
+
+# Audio and Model Caches
+data/audio_cache/
+data/models/
+data/logs/
+*.log
+
+# IDE and Editor configurations
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# OS-generated files
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
