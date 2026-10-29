@@ -113,11 +113,13 @@ class FasterWhisperEngine(BaseSTT):
                 raise ModelNotFoundError(msg)
 
             from faster_whisper import WhisperModel
+            local_only = self.is_model_downloaded() or settings.is_offline()
             self._model = WhisperModel(
                 self._model_size,
                 device=self._device,
                 compute_type=self._compute_type,
                 download_root=str(self._model_dir),
+                local_files_only=local_only,
             )
 
     def transcribe(self, audio_data: bytes, sample_rate: int = 16000) -> str:
