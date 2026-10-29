@@ -234,6 +234,40 @@ def test_graceful_error_recovery() -> bool:
     return True
 
 
+def test_orchestrator_learns_and_recalls_user_name() -> bool:
+    """Verifies that orchestrator extracts name upon utterance and passes it into LLM prompt for recall."""
+    print("-> [Integration Test] Verifying end-to-end name learning and recall in orchestrator...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
+
+    # 1. First turn: User states name
+    mocks["ollama"].chat.return_value = {"role": "assistant", "content": "Pleased to meet you, Naitik."}
+    mocks["ollama"].generate_response.return_value = "Pleased to meet you, Naitik."
+
+    res1 = orchestrator.process_text_input("My name is Naitik")
+    assert "Pleased to meet you, Naitik." in res1
+
+    # Verify SQLite memory immediately contains user_name
+    known_facts = orchestrator.context.get_known_facts()
+    assert known_facts.get("user_name") == "Naitik", f"Expected user_name='Naitik', got {known_facts}"
+
+    # 2. Second turn: User asks "What is my name?"
+    mocks["ollama"].chat.return_value = {"role": "assistant", "content": "Your name is Naitik."}
+    mocks["ollama"].generate_response.return_value = "Your name is Naitik."
+
+    res2 = orchestrator.process_text_input("What is my name?")
+    assert res2 == "Your name is Naitik."
+
+    # Verify that the LLM was called with the injected fact in the system prompt
+    last_call_messages = mocks["ollama"].generate_response.call_args[1].get("messages") or \
+                         mocks["ollama"].generate_response.call_args[0][0]
+    system_prompt = last_call_messages[0]["content"]
+    assert "KNOWN CONTEXT ABOUT USER:" in system_prompt
+    assert "user_name: Naitik" in system_prompt
+
+    print("   [PASS] Orchestrator successfully learned name, stored it, and injected it into LLM context.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -247,6 +281,7 @@ def run_all_tests() -> bool:
         test_acoustic_echo_barrier_coordination,
         test_wake_word_worker_activation,
         test_graceful_error_recovery,
+        test_orchestrator_learns_and_recalls_user_name,
     ]
 
     all_passed = True

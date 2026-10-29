@@ -186,6 +186,90 @@ def test_sliding_window_history_truncation() -> bool:
     return True
 
 
+def test_name_declaration_extraction() -> bool:
+    """Verifies heuristic name extraction from user utterances."""
+    print("-> [Unit Test] Verifying name extraction heuristics...")
+    from jarvis.memory.extractor import extract_name_declaration
+
+    test_cases = [
+        ("My name is Naitik", "Naitik"),
+        ("my name is naitik", "Naitik"),
+        ("Hey Jarvis, my name is Naitik Sharma.", "Naitik Sharma"),
+        ("Please call me Naitik", "Naitik"),
+        ("I am Naitik", "Naitik"),
+        ("Remember that my name is Naitik", "Naitik"),
+        ("What is my name?", None),
+        ("Who am I?", None),
+        ("Is my name Naitik?", None),
+        ("I am fine", None),
+        ("I am ready", None),
+        ("I am busy right now", None),
+    ]
+
+    for utterance, expected in test_cases:
+        extracted = extract_name_declaration(utterance)
+        assert extracted == expected, f"Failed for '{utterance}': got '{extracted}', expected '{expected}'"
+
+    print("   [PASS] Name extraction heuristics verified across all positive and negative patterns.")
+    return True
+
+
+def test_automatic_name_learning_and_recall() -> bool:
+    """Verifies that saying 'My name is Naitik' immediately stores the fact and injects it into context."""
+    print("-> [Unit Test] Verifying automatic name learning and recall in ContextManager...")
+    db = DatabaseManager(":memory:")
+    store = MemoryStore(db)
+    ctx = ContextManager(memory_store=store, session_id="test_learning_session")
+
+    # Step 1: Query before name is known
+    msgs_1 = ctx.build_prompt_messages("What is my name?")
+    sys_1 = msgs_1[0]["content"]
+    assert "user_name" not in sys_1, "user_name should not be in prompt before user shares it"
+
+    # Step 2: User states their name
+    msgs_2 = ctx.build_prompt_messages("My name is Naitik")
+    # Immediate persistence check
+    assert store.get_fact("user_name") == "Naitik", "Name must be stored in SQLite upon utterance"
+
+    # Context check for this turn
+    sys_2 = msgs_2[0]["content"]
+    assert "KNOWN CONTEXT ABOUT USER:" in sys_2
+    assert "user_name: Naitik" in sys_2
+
+    # Step 3: Subsequent turn asking "What is my name?"
+    msgs_3 = ctx.build_prompt_messages("What is my name?")
+    sys_3 = msgs_3[0]["content"]
+    assert "user_name: Naitik" in sys_3, "user_name must be present in context for 'What is my name?'"
+
+    print("   [PASS] Automatic name learning and context recall verified.")
+    return True
+
+
+def test_memory_tools_execution() -> bool:
+    """Verifies save_user_fact and get_user_fact tools in the registry."""
+    print("-> [Unit Test] Verifying memory tools in registry...")
+    from jarvis.tools.registry import default_registry
+    import jarvis.tools.memory_tools
+
+    assert "save_user_fact" in default_registry.registered_tools
+    assert "get_user_fact" in default_registry.registered_tools
+
+    save_res = default_registry.execute(
+        "save_user_fact",
+        {"key": "test_preference", "value": "Python 3.14", "category": "dev"},
+    )
+    assert "Successfully saved" in save_res
+
+    get_res = default_registry.execute(
+        "get_user_fact",
+        {"key": "test_preference"},
+    )
+    assert "Python 3.14" in get_res
+
+    print("   [PASS] Memory tools in registry executed successfully.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -199,6 +283,9 @@ def run_all_tests() -> bool:
         test_persistence_across_connections,
         test_context_manager_fact_injection,
         test_sliding_window_history_truncation,
+        test_name_declaration_extraction,
+        test_automatic_name_learning_and_recall,
+        test_memory_tools_execution,
     ]
 
     all_passed = True

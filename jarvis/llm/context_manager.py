@@ -10,6 +10,7 @@ from typing import Any
 import uuid
 
 from jarvis.llm.prompts import build_chat_messages
+from jarvis.memory.extractor import extract_name_declaration
 from jarvis.memory.memory_store import MemoryStore
 from jarvis.utils.logger import get_logger
 
@@ -81,6 +82,14 @@ class ContextManager:
         Builds the complete message array for Ollama chat.
         Injects remembered facts and recent conversation turns.
         """
+        clean_prompt = user_prompt.strip()
+
+        # Inspect prompt for explicit user facts (e.g. name declarations)
+        detected_name = extract_name_declaration(clean_prompt)
+        if detected_name:
+            self.remember("user_name", detected_name, category="personal")
+            logger.info(f"ContextManager learned and stored user name: '{detected_name}'")
+
         # Retrieve all user facts from long-term memory
         facts = self.memory.format_facts_for_prompt()
 
@@ -88,7 +97,7 @@ class ContextManager:
             current_history = list(self._history)
 
         return build_chat_messages(
-            user_prompt=user_prompt,
+            user_prompt=clean_prompt,
             history=current_history,
             system_prompt=system_prompt,
             user_facts=facts,
