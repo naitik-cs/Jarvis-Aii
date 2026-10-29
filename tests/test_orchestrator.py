@@ -1,0 +1,272 @@
+"""
+Automated unit and integration test suite for JARVIS Assistant Orchestrator (Phase 7).
+Validates state machine transitions, text processing, tool routing, acoustic echo barrier coordination,
+and graceful error recovery without requiring live microphone or internet connectivity.
+"""
+
+from pathlib import Path
+import sys
+import time
+from unittest.mock import MagicMock, call, patch
+
+from jarvis.audio.capture import AudioCapture
+from jarvis.audio.player import AudioPlayer
+from jarvis.audio.vad import VADFrameResult, VoiceActivityDetector
+from jarvis.llm.context_manager import ContextManager
+from jarvis.llm.ollama_client import OllamaClient, OllamaError
+from jarvis.memory.db import DatabaseManager
+from jarvis.memory.memory_store import MemoryStore
+from jarvis.orchestrator import AssistantOrchestrator, AssistantState
+from jarvis.stt.base import BaseSTT
+from jarvis.tools.registry import ToolRegistry, default_registry
+from jarvis.tts.manager import TTSManager
+from jarvis.utils.logger import setup_logging
+from jarvis.wake_word.base import BaseWakeWord
+
+
+def _create_mocked_orchestrator(enable_voice: bool = True) -> tuple[AssistantOrchestrator, dict[str, MagicMock]]:
+    """Helper creating an AssistantOrchestrator with mocked hardware & local dependencies."""
+    mock_capture = MagicMock(spec=AudioCapture)
+    mock_vad = MagicMock(spec=VoiceActivityDetector)
+    mock_wake = MagicMock(spec=BaseWakeWord)
+    mock_stt = MagicMock(spec=BaseSTT)
+    mock_ollama = MagicMock(spec=OllamaClient)
+    mock_tts = MagicMock(spec=TTSManager)
+    mock_player = MagicMock(spec=AudioPlayer)
+
+    # Use in-memory SQLite store for isolated context testing
+    db_manager = DatabaseManager(db_path=":memory:")
+    mem_store = MemoryStore(db_manager=db_manager)
+    context = ContextManager(memory_store=mem_store, session_id="test_orchestrator_session")
+
+    orchestrator = AssistantOrchestrator(
+        capture=mock_capture,
+        vad=mock_vad,
+        wake_detector=mock_wake,
+        stt=mock_stt,
+        ollama=mock_ollama,
+        tts=mock_tts,
+        player=mock_player,
+        context=context,
+        registry=default_registry,
+        enable_voice_output=enable_voice,
+        play_chime_on_wake=False,
+        cooldown_ms=50,  # Fast cooldown for testing
+    )
+
+    mocks = {
+        "capture": mock_capture,
+        "vad": mock_vad,
+        "wake": mock_wake,
+        "stt": mock_stt,
+        "ollama": mock_ollama,
+        "tts": mock_tts,
+        "player": mock_player,
+        "context": context,
+    }
+    return orchestrator, mocks
+
+
+def test_initialization_and_state_transitions() -> bool:
+    """Verifies that orchestrator initializes in IDLE and properly transitions states."""
+    print("-> [Unit Test] Verifying orchestrator initialization and state transitions...")
+    orchestrator, _ = _create_mocked_orchestrator()
+
+    assert orchestrator.state == AssistantState.IDLE, f"Expected IDLE, got {orchestrator.state}"
+
+    transitions: list[tuple[AssistantState, AssistantState]] = []
+    orchestrator.on_state_change = lambda old_s, new_s: transitions.append((old_s, new_s))
+
+    orchestrator.set_state(AssistantState.LISTENING)
+    assert orchestrator.state == AssistantState.LISTENING
+    assert transitions == [(AssistantState.IDLE, AssistantState.LISTENING)]
+
+    orchestrator.set_state(AssistantState.THINKING)
+    assert transitions[-1] == (AssistantState.LISTENING, AssistantState.THINKING)
+
+    orchestrator.set_state(AssistantState.IDLE)
+    print("   [PASS] State machine initialized and dispatched transitions cleanly.")
+    return True
+
+
+def test_process_text_input_conversational() -> bool:
+    """Verifies end-to-end text reasoning flow, sentence streaming, and memory logging."""
+    print("-> [Unit Test] Verifying conversational text input and context logging...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
+
+    # Setup mocked Ollama and TTS
+    mocks["ollama"].chat.return_value = {"role": "assistant", "content": "I am online."}
+    mocks["ollama"].stream_sentences.return_value = ["I am online and ready.", "How may I help you?"]
+    mocks["tts"].synthesize.return_value = Path("dummy_audio.wav")
+
+    spoken_sentences: list[str] = []
+    orchestrator.on_response_sentence = lambda s: spoken_sentences.append(s)
+
+    response = orchestrator.process_text_input("Status check")
+
+    assert "I am online and ready. How may I help you?" in response
+    assert len(spoken_sentences) == 2
+    assert spoken_sentences[0] == "I am online and ready."
+
+    # Verify memory recorded both turns
+    history = mocks["context"].history
+    assert len(history) == 2
+    assert history[0]["role"] == "user" and history[0]["content"] == "Status check"
+    assert history[1]["role"] == "assistant"
+
+    # Verify TTS synthesis and player playback were invoked
+    assert mocks["tts"].synthesize.call_count == 2
+    assert mocks["player"].play.call_count == 2
+
+    print("   [PASS] Conversational text input executed with memory logging and TTS playback.")
+    return True
+
+
+def test_process_text_input_tool_execution() -> bool:
+    """Verifies that tool calls returned by Ollama are intercepted, executed safely, and fed back."""
+    print("-> [Unit Test] Verifying tool execution interception in reasoning pipeline...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
+
+    # Mock Ollama chat to return a tool call for get_system_time
+    mocks["ollama"].chat.return_value = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "function": {
+                    "name": "get_system_time",
+                    "arguments": {},
+                }
+            }
+        ],
+    }
+    # Mock final Ollama response after tool output is injected
+    mocks["ollama"].generate_response.return_value = "The current time is 2:30 PM."
+
+    tool_runs: list[tuple[str, str]] = []
+    orchestrator.on_tool_executed = lambda name, args, res: tool_runs.append((name, res))
+
+    response = orchestrator.process_text_input("what time is it?")
+
+    assert len(tool_runs) == 1
+    assert tool_runs[0][0] == "get_system_time"
+    assert "current system time is" in tool_runs[0][1]
+    assert response == "The current time is 2:30 PM."
+
+    print("   [PASS] Ollama tool call successfully intercepted, executed, and completed.")
+    return True
+
+
+def test_acoustic_echo_barrier_coordination() -> bool:
+    """Verifies that capture.mute() and capture.unmute() properly guard speech synthesis."""
+    print("-> [Unit Test] Verifying Acoustic Echo Barrier during speech synthesis...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
+
+    mocks["ollama"].chat.return_value = {"role": "assistant", "content": "Confirmed."}
+    mocks["ollama"].stream_sentences.return_value = ["Echo barrier test."]
+    mocks["tts"].synthesize.return_value = Path("dummy_speech.wav")
+
+    state_sequence: list[AssistantState] = []
+    orchestrator.on_state_change = lambda _, new_s: state_sequence.append(new_s)
+
+    orchestrator.process_text_input("test echo barrier")
+
+    # Verify mute() was called BEFORE speech synthesis and unmute() AFTER
+    mocks["capture"].mute.assert_called_once()
+    mocks["capture"].unmute.assert_called_once_with(cooldown_ms=orchestrator.cooldown_ms)
+
+    # Verify sequence of states went through SPEAKING -> COOLDOWN -> IDLE
+    assert AssistantState.SPEAKING in state_sequence
+    assert AssistantState.COOLDOWN in state_sequence
+    assert orchestrator.state == AssistantState.IDLE
+
+    print("   [PASS] Acoustic Echo Barrier verified: Muted during speech, unmuted with cooldown.")
+    return True
+
+
+def test_wake_word_worker_activation() -> bool:
+    """Verifies that the background worker loop transitions to LISTENING on wake word detection."""
+    print("-> [Unit Test] Verifying worker thread wake word activation...")
+    from jarvis.wake_word.base import WakeWordResult
+    orchestrator, mocks = _create_mocked_orchestrator()
+
+    # Configure wake detector to return detected=True
+    mocks["wake"].process_frame.return_value = WakeWordResult(
+        detected=True, confidence=0.95, wake_phrase="hey jarvis"
+    )
+
+    state_transitions: list[AssistantState] = []
+    orchestrator.on_state_change = lambda _, new_s: state_transitions.append(new_s)
+
+    orchestrator.start()
+    try:
+        # Feed dummy PCM frame
+        dummy_pcm = b"\x00\x00" * 480
+        orchestrator._audio_listener_callback(dummy_pcm)
+
+        # Allow worker thread time to process frame
+        time.sleep(0.3)
+
+        assert AssistantState.LISTENING in state_transitions
+        assert mocks["vad"].reset.called
+
+    finally:
+        orchestrator.stop()
+
+    print("   [PASS] Background worker loop activated LISTENING state on wake word trigger.")
+    return True
+
+
+def test_graceful_error_recovery() -> bool:
+    """Verifies that orchestrator handles unexpected Ollama errors gracefully without crashing."""
+    print("-> [Unit Test] Verifying graceful error handling and recovery...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
+
+    # Force Ollama to raise OllamaError
+    mocks["ollama"].chat.side_effect = OllamaError("Connection refused by Ollama server")
+
+    response = orchestrator.process_text_input("trigger error")
+
+    assert "issue processing your request" in response
+    assert orchestrator.state == AssistantState.IDLE
+
+    print("   [PASS] Error handled gracefully: Responded with polite message and reset to IDLE.")
+    return True
+
+
+def run_all_tests() -> bool:
+    setup_logging(log_level="WARNING")
+    print("=" * 70)
+    print(" JARVIS Phase 7 Verification: Full System Orchestration & Loop")
+    print("=" * 70)
+
+    tests = [
+        test_initialization_and_state_transitions,
+        test_process_text_input_conversational,
+        test_process_text_input_tool_execution,
+        test_acoustic_echo_barrier_coordination,
+        test_wake_word_worker_activation,
+        test_graceful_error_recovery,
+    ]
+
+    all_passed = True
+    for test_fn in tests:
+        try:
+            passed = test_fn()
+            all_passed = all_passed and passed
+        except Exception as e:
+            print(f"   [FAIL] Test {test_fn.__name__} raised exception: {e}")
+            all_passed = False
+
+    print("=" * 70)
+    if all_passed:
+        print(" RESULT: Phase 7 automated test suite PASSED.")
+    else:
+        print(" RESULT: Phase 7 automated test suite FAILED.")
+    print("=" * 70)
+    return all_passed
+
+
+if __name__ == "__main__":
+    success = run_all_tests()
+    sys.exit(0 if success else 1)

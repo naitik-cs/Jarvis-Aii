@@ -151,6 +151,56 @@ class OllamaClient:
         """
         return "".join(self.stream_tokens(messages=messages, temperature=temperature)).strip()
 
+    def chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> dict[str, Any]:
+        """
+        Executes a non-streaming chat completion request with optional tool schemas.
+
+        Args:
+            messages: List of message dictionaries.
+            tools: Optional list of tool schema definitions formatted for Ollama.
+            temperature: Sampling temperature.
+
+        Returns:
+            The 'message' dictionary from Ollama (contains 'role', 'content', and optional 'tool_calls').
+        """
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {
+                "temperature": temperature,
+            },
+        }
+        if tools:
+            payload["tools"] = tools
+
+        try:
+            with httpx.Client(timeout=float(self.timeout)) as client:
+                res = client.post(self._chat_endpoint, json=payload)
+                if res.status_code != 200:
+                    raise OllamaError(f"Ollama returned HTTP {res.status_code}: {res.text}")
+                data = res.json()
+                return data.get("message", {})
+        except httpx.ConnectError as e:
+            msg = f"Cannot connect to Ollama at {self.base_url}."
+            logger.error(msg)
+            raise OllamaError(msg) from e
+        except httpx.TimeoutException as e:
+            msg = f"Ollama request timed out after {self.timeout} seconds."
+            logger.error(msg)
+            raise OllamaError(msg) from e
+        except Exception as e:
+            if isinstance(e, OllamaError):
+                raise
+            msg = f"Unexpected error while communicating with Ollama: {e}"
+            logger.error(msg)
+            raise OllamaError(msg) from e
+
     def ask(self, prompt: str, user_facts: list[str] | None = None) -> str:
         """
         Convenience one-shot query method with default voice system prompt.

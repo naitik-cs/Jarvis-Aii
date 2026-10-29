@@ -85,9 +85,12 @@ class ToolRegistry:
                 continue
 
             schemas.append({
-                "name": tool.name,
-                "description": tool.description,
-                "parameters": tool.parameters,
+                "type": "function",
+                "function": {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
+                },
             })
         return schemas
 

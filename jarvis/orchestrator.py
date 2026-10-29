@@ -1,0 +1,393 @@
+"""
+Central Assistant Orchestrator for JARVIS.
+Integrates AudioCapture, WakeWord, VAD, STT, LLM reasoning, safe tool execution,
+TTS speech synthesis, and acoustic echo protection into an event-driven voice pipeline.
+"""
+
+from collections.abc import Callable
+from enum import Enum
+import json
+from pathlib import Path
+import queue
+import threading
+import time
+from typing import Any
+
+from config import settings
+from jarvis.audio.capture import AudioCapture
+from jarvis.audio.player import AudioPlayer
+from jarvis.audio.vad import VoiceActivityDetector
+from jarvis.llm.context_manager import ContextManager
+from jarvis.llm.ollama_client import OllamaClient
+from jarvis.stt.base import BaseSTT
+from jarvis.stt.whisper_engine import FasterWhisperEngine
+from jarvis.tools.registry import ToolRegistry, default_registry
+from jarvis.tts.manager import TTSManager
+from jarvis.utils.logger import get_logger
+from jarvis.wake_word.base import BaseWakeWord
+from jarvis.wake_word.chime import play_activation_chime
+from jarvis.wake_word.detector import OpenWakeWordDetector
+
+logger = get_logger("jarvis.orchestrator")
+
+
+class AssistantState(str, Enum):
+    """Lifecycle states of the JARVIS assistant."""
+    IDLE = "IDLE"
+    LISTENING = "LISTENING"
+    TRANSCRIBING = "TRANSCRIBING"
+    THINKING = "THINKING"
+    TOOL_EXECUTION = "TOOL_EXECUTION"
+    SPEAKING = "SPEAKING"
+    COOLDOWN = "COOLDOWN"
+    ERROR = "ERROR"
+
+
+class AssistantOrchestrator:
+    """
+    Main controller and event loop orchestrating the JARVIS voice assistant.
+    Coordinates audio capture, wake detection, VAD, STT, Ollama, tools, and TTS.
+    """
+
+    def __init__(
+        self,
+        capture: AudioCapture | None = None,
+        vad: VoiceActivityDetector | None = None,
+        wake_detector: BaseWakeWord | None = None,
+        stt: BaseSTT | None = None,
+        ollama: OllamaClient | None = None,
+        tts: TTSManager | None = None,
+        player: AudioPlayer | None = None,
+        context: ContextManager | None = None,
+        registry: ToolRegistry | None = None,
+        confirmation_handler: Callable[[str], bool] | None = None,
+        enable_voice_output: bool = True,
+        play_chime_on_wake: bool = True,
+        cooldown_ms: int = 400,
+    ) -> None:
+        self.player = player or AudioPlayer()
+        self.tts = tts or TTSManager(player=self.player)
+        self.ollama = ollama or OllamaClient()
+        self.context = context or ContextManager()
+        self.registry = registry or default_registry
+        self.confirmation_handler = confirmation_handler
+
+        self.vad = vad or VoiceActivityDetector(silence_timeout_ms=settings.vad_silence_timeout_ms)
+        self.stt = stt or FasterWhisperEngine()
+        self.wake_detector = wake_detector or OpenWakeWordDetector()
+        self.capture = capture or AudioCapture()
+
+        self.enable_voice_output = enable_voice_output
+        self.play_chime_on_wake = play_chime_on_wake
+        self.cooldown_ms = cooldown_ms
+
+        # State management
+        self._state = AssistantState.IDLE
+        self._state_lock = threading.Lock()
+
+        # Thread coordination
+        self._is_running = False
+        self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=150)
+        self._worker_thread: threading.Thread | None = None
+
+        # Observer callbacks
+        self.on_state_change: Callable[[AssistantState, AssistantState], Any] | None = None
+        self.on_speech_recognized: Callable[[str], Any] | None = None
+        self.on_response_sentence: Callable[[str], Any] | None = None
+        self.on_tool_executed: Callable[[str, dict[str, Any], str], Any] | None = None
+
+    @property
+    def state(self) -> AssistantState:
+        """Returns the current operational state."""
+        with self._state_lock:
+            return self._state
+
+    def set_state(self, new_state: AssistantState) -> None:
+        """Transitions to a new state and notifies observers."""
+        with self._state_lock:
+            old_state = self._state
+            if old_state == new_state:
+                return
+            self._state = new_state
+
+        logger.info(f"State transition: {old_state.value} -> {new_state.value}")
+        if self.on_state_change:
+            try:
+                self.on_state_change(old_state, new_state)
+            except Exception as e:
+                logger.debug(f"Error in on_state_change observer: {e}")
+
+    def _audio_listener_callback(self, frame: bytes) -> None:
+        """Subscribed listener callback receiving PCM frames from AudioCapture."""
+        if not self._is_running:
+            return
+        try:
+            self._audio_queue.put_nowait(frame)
+        except queue.Full:
+            # Drop oldest frame if worker falls behind to prevent memory leak
+            try:
+                self._audio_queue.get_nowait()
+                self._audio_queue.put_nowait(frame)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def start(self) -> None:
+        """Starts the background audio processing worker and microphone capture."""
+        if self._is_running:
+            return
+
+        logger.info("Starting JARVIS Assistant Orchestrator...")
+        self._is_running = True
+        self.set_state(AssistantState.IDLE)
+
+        # Connect audio listener
+        self.capture.add_listener(self._audio_listener_callback)
+        self.capture.start()
+
+        # Launch background audio processing thread
+        self._worker_thread = threading.Thread(
+            target=self._orchestration_loop,
+            daemon=True,
+            name="JarvisOrchestratorWorker",
+        )
+        self._worker_thread.start()
+        logger.info("JARVIS Assistant Orchestrator active and listening for wake word.")
+
+    def stop(self) -> None:
+        """Stops the orchestrator, cleans up audio streams, and stops playback."""
+        if not self._is_running:
+            return
+
+        logger.info("Stopping JARVIS Assistant Orchestrator...")
+        self._is_running = False
+
+        self.capture.remove_listener(self._audio_listener_callback)
+        self.capture.stop()
+        self.player.stop()
+
+        if self._worker_thread and self._worker_thread.is_alive():
+            if threading.current_thread() != self._worker_thread:
+                self._worker_thread.join(timeout=2.0)
+
+        self.set_state(AssistantState.IDLE)
+        logger.info("JARVIS Assistant Orchestrator stopped.")
+
+    def _orchestration_loop(self) -> None:
+        """Worker thread processing audio frames through wake detection and VAD endpointing."""
+        speech_frames: list[bytes] = []
+        listening_start_time = 0.0
+        max_listen_seconds = 12.0
+
+        while self._is_running:
+            try:
+                frame = self._audio_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            current_state = self.state
+
+            # --- State: IDLE (Continuous wake-word listening) ---
+            if current_state == AssistantState.IDLE:
+                try:
+                    wake_result = self.wake_detector.process_frame(frame)
+                    wake_detected = wake_result.detected
+                except Exception as e:
+                    logger.debug(f"Wake detector error: {e}")
+                    wake_detected = False
+
+                if wake_detected:
+                    logger.info("Wake word detected! Activating JARVIS...")
+                    self.set_state(AssistantState.LISTENING)
+                    if self.play_chime_on_wake:
+                        play_activation_chime(player=self.player, blocking=False)
+
+                    self.vad.reset()
+                    speech_frames.clear()
+                    listening_start_time = time.time()
+
+            # --- State: LISTENING (Collecting speech until VAD endpointing) ---
+            elif current_state == AssistantState.LISTENING:
+                speech_frames.append(frame)
+                vad_result = self.vad.process_frame(frame)
+
+                # Check if silence endpointing occurred
+                if vad_result.is_endpoint:
+                    logger.info(f"Speech endpoint detected ({len(speech_frames)} frames collected).")
+                    audio_data = b"".join(speech_frames)
+                    speech_frames.clear()
+                    self._process_recorded_audio(audio_data)
+
+                # Timeout fallback: user triggered wake word but did not speak
+                elif (time.time() - listening_start_time) > max_listen_seconds:
+                    if not self.vad.is_speech_active:
+                        logger.info("Listening timed out with no speech detected. Returning to IDLE.")
+                        speech_frames.clear()
+                        self.set_state(AssistantState.IDLE)
+                    else:
+                        # Max speech duration reached; transcribe what we have
+                        logger.info("Maximum speech duration reached. Processing speech.")
+                        audio_data = b"".join(speech_frames)
+                        speech_frames.clear()
+                        self._process_recorded_audio(audio_data)
+
+            # In other states (THINKING, SPEAKING, COOLDOWN), audio frames are ignored
+            else:
+                speech_frames.clear()
+
+    def _process_recorded_audio(self, audio_data: bytes) -> None:
+        """Transcribes recorded audio and routes through the reasoning and speech pipeline."""
+        self.set_state(AssistantState.TRANSCRIBING)
+
+        try:
+            transcript = self.stt.transcribe(audio_data).strip()
+        except Exception as e:
+            logger.error(f"Speech transcription failed: {e}")
+            transcript = ""
+
+        if not transcript:
+            logger.info("Empty transcription or noise. Returning to IDLE.")
+            self.set_state(AssistantState.IDLE)
+            return
+
+        logger.info(f"User Spoken Utterance: \"{transcript}\"")
+        if self.on_speech_recognized:
+            try:
+                self.on_speech_recognized(transcript)
+            except Exception as e:
+                logger.debug(f"Error in on_speech_recognized callback: {e}")
+
+        # Process the transcribed text through reasoning & speech pipeline
+        self.process_text_input(transcript)
+
+    def process_text_input(self, user_prompt: str) -> str:
+        """
+        Processes a user prompt (from voice transcription or direct text input).
+        Handles memory context, safe tool calls, sentence-streaming TTS, and echo cooldown.
+
+        Args:
+            user_prompt: The text input from the user.
+
+        Returns:
+            The complete spoken/generated response text from JARVIS.
+        """
+        clean_prompt = user_prompt.strip()
+        if not clean_prompt:
+            self.set_state(AssistantState.IDLE)
+            return ""
+
+        self.set_state(AssistantState.THINKING)
+        full_response_parts: list[str] = []
+
+        try:
+            # 1. Build conversational context with long-term memory & history
+            messages = self.context.build_prompt_messages(clean_prompt)
+
+            # 2. Check for tool execution using Ollama function calling
+            tool_schemas = self.registry.get_tool_schemas_for_llm()
+            has_tool_run = False
+
+            if tool_schemas:
+                chat_res = self.ollama.chat(messages=messages, tools=tool_schemas)
+                tool_calls = chat_res.get("tool_calls", [])
+
+                if tool_calls:
+                    self.set_state(AssistantState.TOOL_EXECUTION)
+                    # Append assistant's tool-call message
+                    messages.append(chat_res)
+
+                    for tc in tool_calls:
+                        fn = tc.get("function", {})
+                        t_name = fn.get("name", "")
+                        t_args = fn.get("arguments", {})
+                        if isinstance(t_args, str):
+                            try:
+                                t_args = json.loads(t_args)
+                            except Exception:
+                                t_args = {}
+
+                        logger.info(f"Executing tool '{t_name}' with args: {t_args}")
+                        tool_output = self.registry.execute(
+                            tool_name=t_name,
+                            arguments=t_args,
+                            confirmation_handler=self.confirmation_handler,
+                        )
+
+                        if self.on_tool_executed:
+                            try:
+                                self.on_tool_executed(t_name, t_args, tool_output)
+                            except Exception as e:
+                                logger.debug(f"Error in on_tool_executed callback: {e}")
+
+                        # Append tool response
+                        messages.append({
+                            "role": "tool",
+                            "content": tool_output,
+                        })
+                    has_tool_run = True
+
+            # 3. Stream or generate final response sentences
+            if self.enable_voice_output:
+                self.set_state(AssistantState.SPEAKING)
+                # Mute mic capture before generating speech (Acoustic Echo Barrier)
+                self.capture.mute()
+
+                # Stream sentences directly from Ollama
+                for sentence in self.ollama.stream_sentences(messages=messages):
+                    clean_sentence = sentence.strip()
+                    if not clean_sentence:
+                        continue
+
+                    full_response_parts.append(clean_sentence)
+                    if self.on_response_sentence:
+                        try:
+                            self.on_response_sentence(clean_sentence)
+                        except Exception as e:
+                            logger.debug(f"Error in on_response_sentence callback: {e}")
+
+                    # Synthesize and speak sentence
+                    try:
+                        audio_path = self.tts.synthesize(clean_sentence)
+                        self.player.play(audio_path, blocking=True, auto_cleanup=True)
+                    except Exception as e:
+                        logger.warning(f"Failed to synthesize or play sentence '{clean_sentence}': {e}")
+
+                # 4. Enforce Acoustic Echo Cooldown after speech ends
+                self.set_state(AssistantState.COOLDOWN)
+                self.capture.unmute(cooldown_ms=self.cooldown_ms)
+                time.sleep(self.cooldown_ms / 1000.0)
+
+            else:
+                # Text-only mode: stream tokens or generate response without audio playback
+                full_text = self.ollama.generate_response(messages=messages)
+                full_response_parts.append(full_text)
+                if self.on_response_sentence:
+                    try:
+                        self.on_response_sentence(full_text)
+                    except Exception as e:
+                        logger.debug(f"Error in on_response_sentence callback: {e}")
+
+            # 5. Record conversational turns in SQLite memory
+            full_response = " ".join(full_response_parts).strip()
+            self.context.add_user_turn(clean_prompt)
+            self.context.add_assistant_turn(full_response)
+
+            self.set_state(AssistantState.IDLE)
+            return full_response
+
+        except Exception as e:
+            logger.error(f"Error processing user request: {e}")
+            self.set_state(AssistantState.ERROR)
+            error_msg = "I encountered an issue processing your request. Please try again."
+
+            if self.enable_voice_output:
+                try:
+                    self.capture.mute()
+                    audio_path = self.tts.synthesize(error_msg)
+                    self.player.play(audio_path, blocking=True, auto_cleanup=True)
+                except Exception:
+                    pass
+                finally:
+                    self.capture.unmute(cooldown_ms=self.cooldown_ms)
+
+            self.set_state(AssistantState.IDLE)
+            return error_msg
