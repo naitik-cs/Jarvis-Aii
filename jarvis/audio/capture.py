@@ -50,6 +50,7 @@ class AudioCapture:
         # Bounded circular buffer in RAM: max_chunks = max_buffer_seconds / (chunk_ms / 1000)
         max_chunks = int(max_buffer_seconds / (self.chunk_ms / 1000.0))
         self._buffer: deque[bytes] = deque(maxlen=max_chunks)
+        self._listeners: list[Any] = []
         self._lock = threading.Lock()
 
         # Acoustic Echo Barrier states
@@ -59,6 +60,18 @@ class AudioCapture:
         # Stream lifecycle
         self._stream: sd.InputStream | None = None
         self._is_running = False
+
+    def add_listener(self, callback: Any) -> None:
+        """Subscribes a listener to receive real-time unmuted audio frames."""
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_listener(self, callback: Any) -> None:
+        """Unsubscribes a listener."""
+        with self._lock:
+            if callback in self._listeners:
+                self._listeners.remove(callback)
 
     @property
     def is_running(self) -> bool:
@@ -105,6 +118,8 @@ class AudioCapture:
             logger.debug(f"Sounddevice input status flag: {status}")
 
         now = time.time()
+        listeners_to_notify: list[Any] = []
+
         with self._lock:
             # Drop frames if muted or within the post-speech cooldown window
             if self._is_muted or now < self._cooldown_until:
@@ -112,6 +127,14 @@ class AudioCapture:
 
             raw_bytes = bytes(indata)
             self._buffer.append(raw_bytes)
+            listeners_to_notify = list(self._listeners)
+
+        # Notify subscribers outside the lock to prevent deadlocks
+        for listener in listeners_to_notify:
+            try:
+                listener(raw_bytes)
+            except Exception as e:
+                logger.debug(f"Error in AudioCapture listener: {e}")
 
     def start(self) -> None:
         """
