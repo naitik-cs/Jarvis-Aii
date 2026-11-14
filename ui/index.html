@@ -1,0 +1,559 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Voice interface</title>
+<!--
+  Voice HUD page, version 2. Original design. One self-contained file: no external files,
+  works offline. The message format below is the same as in version 1.
+
+  HOW IT RUNS
+  - Served by the assistant at http://127.0.0.1:<port>/ it connects to the WebSocket at /ws
+    on the same host and port, and follows the assistant live.
+  - Opened as a plain file, or with ?demo in the address, it plays a built-in demo.
+  - If the connection drops it shows "Disconnected" and retries every 2 seconds.
+  - Optional address parameters: ?theme=iris|aqua|lime|rose   ?demo
+
+  MESSAGES (server to page, one JSON object per WebSocket message)
+    {"type":"state","state":"IDLE"}
+        state is one of IDLE, LISTENING, TRANSCRIBING, THINKING, TOOL_EXECUTION,
+        SPEAKING, COOLDOWN, ERROR (the orchestrator's AssistantState values).
+        A LISTENING state starts a new turn and clears the captions.
+    {"type":"mic_level","level":0.42}
+        microphone loudness 0..1 while LISTENING, up to about 20 per second.
+    {"type":"speech_level","level":0.42}
+        loudness 0..1 of the voice being played while SPEAKING, up to about 20 per second.
+    {"type":"speech_envelope","values":[0.1,0.5,...],"interval_ms":50}
+        alternative to speech_level: send once when a sentence starts playing.
+    {"type":"user_text","text":"what the user said"}
+    {"type":"assistant_text","text":"one reply sentence, sent as it starts to be spoken"}
+    {"type":"info","mode":"hybrid"}
+        optional, shown in the top corner.
+  If no speech level or envelope arrives while SPEAKING, the page animates a simulated pulse.
+  The page never sends anything to the server.
+
+  WHAT YOU SEE
+  - A field of dots on rings. Listening: ripples and sparks travel inward.
+    Speaking: ripples and sparks travel outward. Thinking: arms rotate and lights orbit.
+  - Wavy lines around the centre and the edge that move with the loudness.
+  - A ring pulse each time listening or speaking starts.
+-->
+<style>
+  :root { --c: 150,140,255; --c2: 90,200,255; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background:
+      radial-gradient(ellipse at 50% 40%, rgba(var(--c), .11) 0%, rgba(var(--c), 0) 46%),
+      radial-gradient(ellipse at 50% 40%, #0d1220 0%, #06070c 58%, #020307 100%);
+    color: #e8ecf5;
+    font-family: "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+    overflow: hidden;
+  }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+
+  .top {
+    position: fixed; top: 12px; left: 18px; right: 18px;
+    display: grid; grid-template-columns: 1fr auto 1fr; align-items: center;
+    font-size: 12px; letter-spacing: .04em; color: #7f889c;
+  }
+  .left { display: flex; align-items: center; gap: 8px; }
+  .lamp { width: 7px; height: 7px; border-radius: 50%; background: rgb(var(--c2)); box-shadow: 0 0 8px rgb(var(--c2)); transition: background .4s, box-shadow .4s; }
+  .clock { text-align: center; font-variant-numeric: tabular-nums; color: #8a93a6; }
+  .clock b { font-weight: 500; font-size: 14px; color: #dfe5f2; margin-right: 8px; }
+  .themes { justify-self: end; display: flex; gap: 10px; }
+  .themes button {
+    width: 16px; height: 16px; border-radius: 50%; padding: 0; cursor: pointer;
+    border: 1px solid rgba(255,255,255,.25);
+  }
+  .themes button[aria-pressed="true"] { outline: 2px solid rgba(255,255,255,.75); outline-offset: 2px; }
+
+  .cap { position: fixed; left: 0; right: 0; bottom: 0; padding: 0 24px 22px; text-align: center; }
+  #status {
+    display: inline-flex; align-items: center; gap: 12px;
+    font-size: 12px; letter-spacing: .3em; padding-left: .3em; text-transform: uppercase;
+    color: rgb(var(--c2)); margin: 0 0 10px; min-height: 18px; transition: color .4s;
+  }
+  #status::before, #status::after { content: ""; width: 30px; height: 1px; background: linear-gradient(90deg, transparent, currentColor); }
+  #status::after { transform: scaleX(-1); }
+  #you { font-size: 14px; color: #8a93a6; margin: 0 0 6px; min-height: 20px; }
+  #reply { font-size: 19px; line-height: 1.45; margin: 0 auto; max-width: 34em; min-height: 56px; }
+  .demo { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; margin-top: 12px; }
+  .demo button {
+    background: rgba(255,255,255,.04); color: #c9d0de; cursor: pointer;
+    border: 1px solid rgba(255,255,255,.16); border-radius: 8px;
+    padding: 6px 12px; font: inherit; font-size: 13px;
+  }
+  .demo button:hover { background: rgba(255,255,255,.09); }
+  .demo button[aria-pressed="true"] { border-color: rgb(var(--c2)); color: rgb(var(--c2)); }
+  button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<canvas id="c" aria-hidden="true"></canvas>
+
+<div class="top">
+  <div class="left"><span class="lamp" id="lamp"></span><span id="link">Demo</span></div>
+  <div class="clock"><b id="time">00:00</b><span id="date"></span></div>
+  <div class="themes" id="themes" role="group" aria-label="Colour theme"></div>
+</div>
+
+<div class="cap">
+  <p id="status" role="status" aria-live="polite">Ready</p>
+  <p id="you"></p>
+  <p id="reply"></p>
+  <div class="demo" id="demo">
+    <button data-s="ready">Ready</button>
+    <button data-s="listening">Listening</button>
+    <button data-s="thinking">Thinking</button>
+    <button data-s="speaking">Speaking</button>
+    <button id="play">Play demo</button>
+  </div>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  // ---------- settings ----------
+  // each theme has two colours: a (centre) and b (edge)
+  const THEMES = {
+    iris: { a: [150, 140, 255], b: [90, 200, 255] },
+    aqua: { a: [70, 225, 215], b: [80, 150, 255] },
+    lime: { a: [170, 240, 120], b: [70, 220, 190] },
+    rose: { a: [255, 120, 170], b: [170, 130, 255] }
+  };
+  const ERR = [255, 96, 96];
+  const OFF = [120, 130, 150];
+  const RINGS = 11;
+  const FRAME_MS = 32;                       // about 30 frames per second
+  const STATES = ['ready', 'listening', 'thinking', 'speaking', 'error', 'offline'];
+  const LABEL = {
+    ready: 'Ready', listening: 'Listening', thinking: 'Thinking',
+    speaking: 'Speaking', error: 'Something went wrong', offline: 'Disconnected'
+  };
+  // orchestrator state -> visual state
+  const MAP = {
+    IDLE: 'ready', COOLDOWN: 'ready', LISTENING: 'listening', TRANSCRIBING: 'thinking',
+    THINKING: 'thinking', TOOL_EXECUTION: 'thinking', SPEAKING: 'speaking', ERROR: 'error'
+  };
+
+  // ---------- elements ----------
+  const cv = document.getElementById('c');
+  const ctx = cv.getContext('2d');
+  const elStatus = document.getElementById('status');
+  const elYou = document.getElementById('you');
+  const elReply = document.getElementById('reply');
+  const elLink = document.getElementById('link');
+  const elLamp = document.getElementById('lamp');
+  const elDemo = document.getElementById('demo');
+  const elThemes = document.getElementById('themes');
+  const elTime = document.getElementById('time');
+  const elDate = document.getElementById('date');
+  const params = new URLSearchParams(location.search);
+  const reduce = !!(window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const clamp = v => Math.max(0, Math.min(1, +v || 0));
+  const mix = (p, q, f) => p.map((v, i) => Math.round(v + (q[i] - v) * f));
+  const css = c => 'rgb(' + c.join(',') + ')';
+
+  // seeded random, so the layout is the same every time
+  let seed = 20261114;
+  function rnd() {
+    seed = seed + 0x6D2B79F5 | 0;
+    let x = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    x = x + Math.imul(x ^ x >>> 7, 61 | x) ^ x;
+    return ((x ^ x >>> 14) >>> 0) / 4294967296;
+  }
+
+  // ---------- geometry ----------
+  let W = 0, H = 0, U = 1, cx = 0, cy = 0;
+  const dots = [];
+  const ROT = [];
+  for (let k = 0; k < RINGS; k++) {
+    const n = Math.round(14 + k * 7.5);
+    for (let i = 0; i < n; i++) dots.push({ k, th: i / n * Math.PI * 2 + k * 0.13, ph: rnd() * 6.283 });
+    ROT.push((k % 2 ? 1 : -1) * (0.012 + 0.003 * k));      // neighbouring rings drift opposite ways
+  }
+  const dust = [];
+  for (let i = 0; i < 110; i++) {
+    dust.push({ x: rnd(), y: rnd(), s: 0.7 + rnd() * 1.3, a: 0.06 + rnd() * 0.22, ph: rnd() * 6.283, sp: 0.3 + rnd() * 0.8 });
+  }
+  function layout() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    W = window.innerWidth; H = window.innerHeight;
+    cv.width = Math.max(1, Math.round(W * dpr));
+    cv.height = Math.max(1, Math.round(H * dpr));
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    U = Math.min(W, H * 0.78) * 0.345;
+    cx = W / 2; cy = H * 0.40;
+  }
+
+  // ---------- glow sprites ----------
+  function sprite(rgb, size) {
+    const o = document.createElement('canvas');
+    o.width = o.height = size;
+    const g = o.getContext('2d');
+    const gr = g.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+    const c = rgb.join(',');
+    gr.addColorStop(0, 'rgba(255,255,255,1)');
+    gr.addColorStop(0.18, 'rgba(' + c + ',0.95)');
+    gr.addColorStop(0.5, 'rgba(' + c + ',0.22)');
+    gr.addColorStop(1, 'rgba(' + c + ',0)');
+    g.fillStyle = gr;
+    g.fillRect(0, 0, size, size);
+    return o;
+  }
+  const sprErr = sprite(ERR, 64), sprOff = sprite(OFF, 64);
+  const coreErr = sprite(ERR, 128), coreOff = sprite(OFF, 128);
+  let A = THEMES.iris.a, B = THEMES.iris.b, ringSpr = [], coreSpr = null, haloSpr = null;
+
+  function setTheme(name) {
+    if (!THEMES[name]) name = 'iris';
+    A = THEMES[name].a; B = THEMES[name].b;
+    document.documentElement.style.setProperty('--c', A.join(','));
+    document.documentElement.style.setProperty('--c2', B.join(','));
+    ringSpr = [];
+    for (let k = 0; k < RINGS; k++) ringSpr.push(sprite(mix(A, B, k / (RINGS - 1)), 64));
+    coreSpr = sprite(A, 128);
+    haloSpr = sprite(mix(A, B, 0.5), 128);
+    elThemes.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.t === name ? 'true' : 'false'));
+    try { localStorage.setItem('hudTheme', name); } catch (e) { /* storage not available */ }
+  }
+  Object.keys(THEMES).forEach(name => {
+    const b = document.createElement('button');
+    b.dataset.t = name;
+    b.title = name;
+    b.setAttribute('aria-label', name + ' theme');
+    b.style.background = 'linear-gradient(135deg,' + css(THEMES[name].a) + ',' + css(THEMES[name].b) + ')';
+    b.addEventListener('click', () => setTheme(name));
+    elThemes.appendChild(b);
+  });
+
+  // ---------- state ----------
+  const w = { ready: 1, listening: 0, thinking: 0, speaking: 0, error: 0, offline: 0 };
+  let state = 'ready';
+  const waves = [];
+  function pulse() { waves.push(performance.now()); if (waves.length > 4) waves.shift(); }
+  function setState(s) {
+    if (!LABEL[s]) return;
+    if (s !== state && (s === 'listening' || s === 'speaking')) pulse();
+    state = s;
+    elStatus.textContent = LABEL[s];
+    elStatus.style.color = s === 'error' ? css(ERR) : s === 'offline' ? css(OFF) : '';
+    elDemo.querySelectorAll('button[data-s]').forEach(b => b.setAttribute('aria-pressed', b.dataset.s === s ? 'true' : 'false'));
+  }
+  function setLink(text, kind) {
+    elLink.textContent = text;
+    const c = kind === 'off' ? css(OFF) : kind === 'live' ? 'rgb(120,235,170)' : '';
+    elLamp.style.background = c;
+    elLamp.style.boxShadow = c ? '0 0 8px ' + c : '';
+  }
+
+  // ---------- captions and clock ----------
+  let replyLines = [];
+  function setYou(text) { elYou.textContent = text ? 'You: ' + text : ''; }
+  function addReply(text) {
+    if (!text) return;
+    replyLines.push(text);
+    if (replyLines.length > 2) replyLines.shift();
+    elReply.textContent = replyLines.join(' ');
+    if (elReply.animate && !reduce) elReply.animate([{ opacity: 0.35 }, { opacity: 1 }], { duration: 350, easing: 'ease-out' });
+  }
+  function clearReply() { replyLines = []; elReply.textContent = ''; }
+  function tick() {
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    elTime.textContent = p(d.getHours()) + ':' + p(d.getMinutes());
+    elDate.textContent = p(d.getDate()) + '-' + p(d.getMonth() + 1) + '-' + d.getFullYear();
+  }
+
+  // ---------- loudness ----------
+  let live = false;
+  let lvl = 0, micVal = 0, micAt = -1e9, spVal = 0, spAt = -1e9, env = null;
+  const simSpeech = t => 0.18 + 0.78 * Math.abs(Math.sin(t * 5.1)) * (0.55 + 0.45 * Math.sin(t * 1.3 + 1));
+  const simMic = t => 0.2 + 0.6 * Math.abs(Math.sin(t * 2.3) * Math.sin(t * 0.9 + 1));
+  function targetLevel(now, t) {
+    if (state === 'listening') {
+      if (now - micAt < 400) return micVal;
+      return live ? 0.15 : simMic(t);
+    }
+    if (state === 'speaking') {
+      if (now - spAt < 400) return spVal;
+      if (env) {
+        const i = Math.floor((now - env.t0) / env.dt);
+        if (i >= 0 && i < env.v.length) return env.v[i];
+      }
+      return simSpeech(t);
+    }
+    return 0;
+  }
+
+  // ---------- layer: dot field ----------
+  // listening: ripples travel inward. speaking: ripples travel outward. thinking: arms rotate.
+  function intensity(s, k, th, t, L) {
+    switch (s) {
+      case 'ready': return 0.10 + 0.09 * Math.sin(t * 0.8 - k * 0.55) + 0.04 * Math.sin(th * 3 + t * 0.6 + k);
+      case 'listening': return 0.10 + (0.3 + 0.85 * L) * Math.pow(0.5 + 0.5 * Math.sin(k * 0.9 + t * 7), 1.4) * (0.62 + 0.38 * Math.sin(th * 5 + t * 1.3));
+      case 'thinking': return 0.07 + 0.8 * Math.pow(0.5 + 0.5 * Math.sin(th * 2 - t * 2.4 + k * 0.45), 3);
+      case 'speaking': return 0.10 + (0.3 + 0.9 * L) * Math.pow(0.5 + 0.5 * Math.sin(k * 0.9 - t * 8), 1.5) * (0.72 + 0.28 * Math.sin(th * 4 - t));
+      case 'error': return 0.22 + 0.16 * Math.sin(t * 2.2 - k * 0.2);
+      default: return 0.07 + 0.03 * Math.sin(k + t * 0.5);
+    }
+  }
+  function drawDots(t, wt, we, wo) {
+    for (const d of dots) {
+      const th = d.th + t * ROT[d.k];
+      let I = 0;
+      for (const s of STATES) if (w[s] > 0.01) I += w[s] * intensity(s, d.k, th, t, lvl);
+      I *= 0.86 + 0.14 * Math.sin(t * 2.6 + d.ph);          // twinkle
+      const f = d.k / (RINGS - 1);
+      I = Math.max(0, Math.min(1.2, I)) * (1 - 0.3 * f);
+      const r = U * (0.30 + 0.70 * f);
+      const x = cx + Math.cos(th) * r, y = cy + Math.sin(th) * r;
+      const size = U * 0.066 * (0.5 + 2.0 * I);
+      const a = Math.min(1, 0.16 + I * 1.3);
+      const h = size / 2;
+      if (wt > 0.01) { ctx.globalAlpha = a * wt; ctx.drawImage(ringSpr[d.k], x - h, y - h, size, size); }
+      if (we > 0.01) { ctx.globalAlpha = a * we; ctx.drawImage(sprErr, x - h, y - h, size, size); }
+      if (wo > 0.01) { ctx.globalAlpha = a * wo; ctx.drawImage(sprOff, x - h, y - h, size, size); }
+    }
+  }
+
+  // ---------- layer: dust in the background ----------
+  function drawDust(t, col, k) {
+    ctx.fillStyle = css(col);
+    for (const d of dust) {
+      const x = (d.x + 0.012 * Math.sin(t * 0.05 * d.sp + d.ph)) * W;
+      const y = (d.y + 0.012 * Math.cos(t * 0.04 * d.sp + d.ph)) * H;
+      ctx.globalAlpha = d.a * (0.55 + 0.45 * Math.sin(t * 0.7 * d.sp + d.ph)) * k;
+      ctx.fillRect(x, y, d.s, d.s);
+    }
+  }
+
+  // ---------- layer: wavy lines around the centre and the edge ----------
+  const RIBBONS = [
+    { R: 0.245, n: [3, 5, 8], sp: [1.6, -2.3, 3.1], ph: 0.0, lw: 1.6, al: 0.85, tone: 0, a0: 0.012, gL: 0.10, gS: 0.16 },
+    { R: 0.270, n: [2, 4, 7], sp: [-1.2, 1.9, -2.6], ph: 1.7, lw: 1.1, al: 0.45, tone: 1, a0: 0.014, gL: 0.12, gS: 0.19 },
+    { R: 1.070, n: [3, 6, 9], sp: [0.5, -0.8, 1.1], ph: 0.6, lw: 1.2, al: 0.50, tone: 1, a0: 0.006, gL: 0.045, gS: 0.065 },
+    { R: 1.105, n: [2, 5, 7], sp: [-0.4, 0.7, -0.9], ph: 2.4, lw: 1.0, al: 0.28, tone: 0, a0: 0.007, gL: 0.050, gS: 0.075 }
+  ];
+  const RIB_PTS = 120;
+  function drawRibbons(t, colA, colB, k) {
+    for (const rb of RIBBONS) {
+      const amp = rb.a0 * (1 + 0.4 * w.thinking) + lvl * (w.listening * rb.gL + w.speaking * rb.gS);
+      ctx.beginPath();
+      for (let j = 0; j <= RIB_PTS; j++) {
+        const th = j / RIB_PTS * Math.PI * 2;
+        const wob = 0.6 * Math.sin(rb.n[0] * th + t * rb.sp[0] + rb.ph)
+          + 0.3 * Math.sin(rb.n[1] * th + t * rb.sp[1] + rb.ph * 2)
+          + 0.1 * Math.sin(rb.n[2] * th + t * rb.sp[2]);
+        const r = U * rb.R * (1 + amp * wob);
+        const x = cx + Math.cos(th) * r, y = cy + Math.sin(th) * r;
+        if (j === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.strokeStyle = css(rb.tone ? colB : colA);
+      ctx.lineWidth = rb.lw * 4; ctx.globalAlpha = rb.al * 0.14 * k; ctx.stroke();
+      ctx.lineWidth = rb.lw; ctx.globalAlpha = rb.al * k; ctx.stroke();
+    }
+  }
+
+  // ---------- layer: lights that orbit while thinking ----------
+  const ORBS = [{ r: 0.44, sp: 2.6, ph: 4.0 }, { r: 0.65, sp: -1.9, ph: 0 }, { r: 0.86, sp: 1.4, ph: 2.1 }];
+  function drawOrbiters(t) {
+    const k = w.thinking;
+    if (k < 0.02) return;
+    for (const o of ORBS) {
+      const dir = o.sp > 0 ? 1 : -1;
+      const si = Math.min(RINGS - 1, Math.round(o.r * (RINGS - 1)));
+      for (let i = 0; i < 16; i++) {
+        const ang = t * o.sp + o.ph - dir * i * 0.05;
+        const f = 1 - i / 16;
+        const size = U * 0.11 * (0.4 + 0.6 * f);
+        ctx.globalAlpha = k * f * f * 0.9;
+        ctx.drawImage(ringSpr[si], cx + Math.cos(ang) * U * o.r - size / 2, cy + Math.sin(ang) * U * o.r - size / 2, size, size);
+      }
+    }
+  }
+
+  // ---------- layer: sparks (outward while speaking, inward while listening) ----------
+  const parts = [];
+  function spawnSparks(dt) {
+    if (reduce) return;
+    let rate = 0, out = true;                 // sparks per second
+    if (w.speaking > 0.5) { rate = 16 + 90 * lvl; out = true; }
+    else if (w.listening > 0.5) { rate = 6 + 50 * lvl; out = false; }
+    let n = rate * dt;
+    n = Math.floor(n) + (Math.random() < n % 1 ? 1 : 0);
+    while (n-- > 0 && parts.length < 140) {
+      const a = Math.random() * 6.283;
+      parts.push(out
+        ? { a, r: 0.28, v: 0.40 + Math.random() * 0.55, life: 0, max: 0.9 + Math.random() * 0.7, s: 0.06 + Math.random() * 0.06 }
+        : { a, r: 1.14 + Math.random() * 0.1, v: -(0.35 + Math.random() * 0.45), life: 0, max: 1.2 + Math.random() * 0.6, s: 0.045 + Math.random() * 0.045 });
+    }
+  }
+  function drawSparks(dt) {
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const p = parts[i];
+      p.life += dt; p.r += p.v * dt;
+      if (p.life >= p.max || p.r < 0.27 || p.r > 1.4) { parts.splice(i, 1); continue; }
+      const size = U * p.s;
+      const si = Math.max(0, Math.min(RINGS - 1, Math.round((p.r - 0.3) / 0.7 * (RINGS - 1))));
+      ctx.globalAlpha = Math.sin(Math.PI * p.life / p.max) * 0.95;
+      ctx.drawImage(ringSpr[si], cx + Math.cos(p.a) * U * p.r - size / 2, cy + Math.sin(p.a) * U * p.r - size / 2, size, size);
+    }
+  }
+
+  // ---------- layer: ring pulse when listening or speaking starts ----------
+  function drawWaves(now, col) {
+    for (let i = waves.length - 1; i >= 0; i--) {
+      const p = (now - waves[i]) / 900;
+      if (p >= 1) { waves.splice(i, 1); continue; }
+      ctx.globalAlpha = (1 - p) * (1 - p) * 0.55;
+      ctx.strokeStyle = css(col);
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, U * (0.26 + 0.95 * p), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // ---------- one frame ----------
+  let last = 0;
+  function draw(now, dt) {
+    const t = now / 1000 * (reduce ? 0.35 : 1);
+    lvl += (targetLevel(now, t) - lvl) * 0.25;
+    for (const s of STATES) w[s] += ((s === state ? 1 : 0) - w[s]) * 0.09;
+    const we = w.error, wo = w.offline, wt = Math.max(0, 1 - we - wo);
+    const colA = we > 0.5 ? ERR : wo > 0.5 ? OFF : A;
+    const colB = we > 0.5 ? ERR : wo > 0.5 ? OFF : B;
+    const vis = 1 - 0.55 * wo;               // everything dims when disconnected
+
+    // how strongly the centre glows in the current mix of states
+    const cl = w.speaking * lvl + w.listening * lvl * 0.35
+      + w.thinking * (0.25 + 0.15 * Math.sin(t * 4))
+      + w.ready * (0.12 + 0.06 * Math.sin(t * 1.2))
+      + w.error * 0.2 + w.offline * 0.05;
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'lighter';
+
+    drawDust(t, colB, vis);
+
+    // soft halo behind everything
+    const hs = U * 3.1, hh = hs / 2, ha = 0.10 + 0.18 * cl;
+    if (wt > 0.01) { ctx.globalAlpha = ha * wt; ctx.drawImage(haloSpr, cx - hh, cy - hh, hs, hs); }
+    if (we > 0.01) { ctx.globalAlpha = ha * we; ctx.drawImage(coreErr, cx - hh, cy - hh, hs, hs); }
+    if (wo > 0.01) { ctx.globalAlpha = ha * wo; ctx.drawImage(coreOff, cx - hh, cy - hh, hs, hs); }
+
+    drawDots(t, wt, we, wo);
+    drawRibbons(t, colA, colB, vis);
+    if (wt > 0.5) {
+      drawOrbiters(t);
+      spawnSparks(dt);
+      drawSparks(dt);
+    } else {
+      parts.length = 0;
+    }
+    drawWaves(now, colB);
+
+    // centre
+    const cs = U * (0.5 + 0.6 * cl), ca = Math.min(1, 0.5 + 0.5 * cl), ch = cs / 2;
+    if (wt > 0.01) { ctx.globalAlpha = ca * wt; ctx.drawImage(coreSpr, cx - ch, cy - ch, cs, cs); }
+    if (we > 0.01) { ctx.globalAlpha = ca * we; ctx.drawImage(coreErr, cx - ch, cy - ch, cs, cs); }
+    if (wo > 0.01) { ctx.globalAlpha = ca * wo; ctx.drawImage(coreOff, cx - ch, cy - ch, cs, cs); }
+
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = 1;
+  }
+  function loop(now) {
+    requestAnimationFrame(loop);
+    if (document.hidden) { last = now; return; }   // no work while the window is hidden
+    if (now - last < FRAME_MS) return;
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    draw(now, dt);
+  }
+
+  // ---------- live connection ----------
+  let ws = null, retry = null;
+  const canConnect = !params.has('demo') && /^https?:$/.test(location.protocol)
+    && /^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
+
+  function handle(m) {
+    const now = performance.now();
+    switch (m && m.type) {
+      case 'state': {
+        const s = MAP[String(m.state || '').toUpperCase()];
+        if (!s) break;
+        if (s === 'listening') { setYou(''); clearReply(); }
+        if (s !== 'speaking') env = null;
+        setState(s);
+        break;
+      }
+      case 'mic_level': micVal = clamp(m.level); micAt = now; break;
+      case 'speech_level': spVal = clamp(m.level); spAt = now; break;
+      case 'speech_envelope':
+        if (Array.isArray(m.values) && m.values.length) {
+          env = { v: m.values.map(clamp), dt: Math.max(10, +m.interval_ms || 50), t0: now };
+        }
+        break;
+      case 'user_text': setYou(String(m.text || '')); break;
+      case 'assistant_text': addReply(String(m.text || '')); break;
+      case 'info': if (m.mode) setLink('Connected · ' + String(m.mode), 'live'); break;
+    }
+  }
+  function scheduleRetry() { clearTimeout(retry); retry = setTimeout(connect, 2000); }
+  function connect() {
+    try {
+      ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    } catch (e) { scheduleRetry(); return; }
+    ws.onopen = () => { live = true; setLink('Connected', 'live'); setState('ready'); };
+    ws.onmessage = ev => { let m; try { m = JSON.parse(ev.data); } catch (e) { return; } handle(m); };
+    ws.onclose = () => { live = false; setLink('Disconnected', 'off'); setState('offline'); scheduleRetry(); };
+    ws.onerror = () => { try { ws.close(); } catch (e) { /* already closed */ } };
+  }
+
+  // ---------- built-in demo ----------
+  let timers = [], auto = true;
+  function stopDemo() { timers.forEach(clearTimeout); timers = []; }
+  function later(fn, ms) { timers.push(setTimeout(fn, ms)); }
+  function playTurn() {
+    stopDemo(); setYou(''); clearReply(); setState('listening');
+    later(() => setYou('What time is it?'), 900);
+    later(() => setState('thinking'), 2800);
+    later(() => { setState('speaking'); addReply('It is twenty to two in the afternoon.'); }, 4800);
+    later(() => addReply('Anything else you need?'), 7200);
+    later(() => { setState('ready'); if (auto) later(playTurn, 3500); }, 9300);
+  }
+  elDemo.querySelectorAll('button[data-s]').forEach(b => b.addEventListener('click', () => {
+    auto = false; stopDemo(); setState(b.dataset.s);
+  }));
+  document.getElementById('play').addEventListener('click', () => { auto = true; playTurn(); });
+
+  // ---------- start ----------
+  let saved = null;
+  try { saved = localStorage.getItem('hudTheme'); } catch (e) { /* storage not available */ }
+  setTheme(params.get('theme') || saved || 'iris');
+  layout();
+  window.addEventListener('resize', layout);
+  tick();
+  setInterval(tick, 1000);
+  setState('ready');
+  if (canConnect) {
+    elDemo.hidden = true;
+    setLink('Connecting', 'off');
+    connect();
+  } else {
+    setLink('Demo', '');
+    later(playTurn, 1200);
+  }
+  requestAnimationFrame(loop);
+
+  // small hook for testing from the browser console or an automated check
+  window.hud = { setState, setTheme, handle };
+})();
+</script>
+</body>
+</html>

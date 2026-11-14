@@ -6,8 +6,11 @@ Orchestrates offline and hybrid voice workflows on Windows x64.
 import argparse
 import os
 from pathlib import Path
+import subprocess
 import sys
 import time
+from typing import Any
+import webbrowser
 
 from config import settings
 from jarvis.audio.capture import AudioCapture
@@ -18,7 +21,10 @@ from jarvis.llm.ollama_client import OllamaClient
 from jarvis.orchestrator import AssistantOrchestrator, AssistantState
 from jarvis.stt.whisper_engine import FasterWhisperEngine
 from jarvis.tools.registry import default_registry
+from jarvis.tools.system_control import resolve_executable_path
 from jarvis.tts.manager import TTSManager
+from jarvis.ui.events import HUDEventBus
+from jarvis.ui.server import HUDServer
 from jarvis.utils.lock import SingleInstanceLock
 from jarvis.utils.logger import get_logger, setup_logging
 from jarvis.wake_word.detector import OpenWakeWordDetector
@@ -63,6 +69,11 @@ def parse_arguments() -> argparse.Namespace:
         help="Disable speech synthesis playback (text-only response output)",
     )
     parser.add_argument(
+        "--no-ui",
+        action="store_true",
+        help="Disable the visual HUD interface window and local server",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Enable detailed debug logs to console and logfile",
@@ -75,7 +86,13 @@ def parse_arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def print_status_summary(mode: str, text_only: bool, model: str, active_engine: str | None = None) -> None:
+def print_status_summary(
+    mode: str,
+    text_only: bool,
+    model: str,
+    active_engine: str | None = None,
+    hud_url: str | None = None,
+) -> None:
     print(BANNER)
     print("-" * 65)
     print(f" OPERATIONAL PROFILE : {mode.upper()}")
@@ -101,7 +118,32 @@ def print_status_summary(mode: str, text_only: bool, model: str, active_engine: 
     print(f" INTERACTION MODE    : {'Terminal CLI' if text_only else 'Hands-free Voice (Wake Word)'}")
     if not text_only:
         print(f" WAKE WORD           : 'Hey Jarvis'")
+        print(f" VISUAL HUD          : {hud_url if hud_url else 'Disabled'}")
     print("-" * 65)
+
+
+def launch_hud_window(url: str, logger: Any) -> None:
+    """
+    Opens the HUD page in Microsoft Edge app mode using resolve_executable_path with shell=False.
+    Falls back to the default web browser if Edge cannot be launched.
+    """
+    edge_path = resolve_executable_path("msedge.exe") or resolve_executable_path("edge")
+    launched = False
+
+    if edge_path and os.path.isfile(edge_path):
+        try:
+            subprocess.Popen([edge_path, f"--app={url}", "--window-size=520,680"], shell=False)
+            launched = True
+            logger.info("Launched Visual HUD in Microsoft Edge app mode.")
+        except Exception as e:
+            logger.warning(f"Could not launch Edge app mode: {e}")
+
+    if not launched:
+        try:
+            webbrowser.open(url)
+            logger.info("Launched Visual HUD in default system browser.")
+        except Exception as e:
+            logger.warning(f"Could not open browser for HUD: {e}")
 
 
 def run_text_cli_loop(orchestrator: AssistantOrchestrator) -> None:
@@ -201,7 +243,31 @@ def main() -> None:
         )
         context_manager = ContextManager()
 
-        print_status_summary(args.mode, args.text_only, args.model, tts_manager.active_engine_name)
+        # Initialize Visual HUD Interface if enabled (voice mode without --no-ui)
+        hud_server: HUDServer | None = None
+        event_bus: HUDEventBus | None = None
+        hud_url: str | None = None
+        ui_enabled = not args.no_ui and settings.enable_hud and not args.text_only
+
+        if ui_enabled:
+            event_bus = HUDEventBus()
+            hud_server = HUDServer(
+                event_bus=event_bus,
+                port=settings.hud_port,
+                mode=args.mode,
+            )
+            hud_server.start()
+            theme = settings.hud_theme if settings.hud_theme in ("iris", "aqua", "lime", "rose") else "iris"
+            hud_url = f"{hud_server.url}/?theme={theme}"
+            launch_hud_window(hud_url, logger)
+
+        print_status_summary(
+            args.mode,
+            args.text_only,
+            args.model,
+            tts_manager.active_engine_name,
+            hud_url=hud_url,
+        )
 
         # Pre-flight: Check local Ollama service availability
         ollama_client = OllamaClient(model=args.model)
@@ -226,6 +292,7 @@ def main() -> None:
             context=context_manager,
             registry=default_registry,
             enable_voice_output=enable_voice,
+            event_bus=event_bus,
         )
 
         if not args.text_only:
@@ -237,6 +304,8 @@ def main() -> None:
         else:
             run_voice_loop(orchestrator)
     finally:
+        if hud_server is not None:
+            hud_server.stop()
         instance_lock.release()
 
 

@@ -32,6 +32,8 @@ from jarvis.tools.intent import (
 from jarvis.tools.registry import ToolRegistry, default_registry
 from jarvis.tools.safety import default_console_confirmation_handler
 from jarvis.tts.manager import TTSManager
+from jarvis.ui.envelope import compute_audio_envelope
+from jarvis.ui.events import HUDEventBus
 from jarvis.utils.logger import get_logger
 from jarvis.wake_word.base import BaseWakeWord
 from jarvis.wake_word.chime import play_activation_chime
@@ -74,6 +76,7 @@ class AssistantOrchestrator:
         enable_voice_output: bool = True,
         play_chime_on_wake: bool = True,
         cooldown_ms: int = 400,
+        event_bus: HUDEventBus | None = None,
     ) -> None:
         self.player = player or AudioPlayer()
         self.tts = tts or TTSManager(player=self.player)
@@ -83,6 +86,7 @@ class AssistantOrchestrator:
         self.enable_voice_output = enable_voice_output
         self.play_chime_on_wake = play_chime_on_wake
         self.cooldown_ms = cooldown_ms
+        self.event_bus = event_bus
 
         self.confirmation_handler = confirmation_handler
         if self.confirmation_handler is None:
@@ -135,6 +139,9 @@ class AssistantOrchestrator:
                 self.on_state_change(old_state, new_state)
             except Exception as e:
                 logger.debug(f"Error in on_state_change observer: {e}")
+
+        if self.event_bus:
+            self.event_bus.publish({"type": "state", "state": new_state.value})
 
         if new_state == AssistantState.IDLE:
             self._drain_audio_and_clear_wake_buffers()
@@ -257,6 +264,10 @@ class AssistantOrchestrator:
                 if vad_result.rms > max_rms_observed:
                     max_rms_observed = vad_result.rms
 
+                if self.event_bus:
+                    norm_level = round(min(1.0, max(0.0, vad_result.rms / 1500.0)), 3)
+                    self.event_bus.publish_level({"type": "mic_level", "level": norm_level})
+
                 # Diagnostic: log speech onset once when speech becomes active
                 if self.vad.is_speech_active and not speech_onset_logged:
                     speech_onset_logged = True
@@ -350,6 +361,9 @@ class AssistantOrchestrator:
             except Exception as e:
                 logger.debug(f"Error in on_speech_recognized callback: {e}")
 
+        if self.event_bus:
+            self.event_bus.publish({"type": "user_text", "text": transcript})
+
         # Compute STT latency in ms if speech endpoint time was tracked
         ms_stt = int((t_transcribe_end - speech_endpoint_time) * 1000) if (speech_endpoint_time and t_transcribe_end) else 0
         timing_tracker = {
@@ -386,6 +400,16 @@ class AssistantOrchestrator:
             self.capture.mute()
             audio_path = self.tts.synthesize(prompt_text)
             if audio_path and Path(audio_path).is_file():
+                self.set_state(AssistantState.SPEAKING)
+                envelope = []
+                try:
+                    envelope = compute_audio_envelope(audio_path, interval_ms=50)
+                except Exception:
+                    pass
+                if self.event_bus:
+                    if envelope:
+                        self.event_bus.publish({"type": "speech_envelope", "values": envelope, "interval_ms": 50})
+                    self.event_bus.publish({"type": "assistant_text", "text": prompt_text})
                 self.player.play(audio_path, blocking=True, auto_cleanup=True)
         except Exception as e:
             logger.warning(f"Error speaking confirmation prompt: {e}")
@@ -398,6 +422,7 @@ class AssistantOrchestrator:
                 except queue.Empty:
                     break
             self.capture.unmute(cooldown_ms=150)
+            self.set_state(AssistantState.LISTENING)
 
         # 2. Listen for spoken response (VAD + STT)
         self.vad.reset()
@@ -413,6 +438,10 @@ class AssistantOrchestrator:
                 continue
 
             vad_result = self.vad.process_frame(frame)
+            if self.event_bus:
+                norm_level = round(min(1.0, max(0.0, vad_result.rms / 1500.0)), 3)
+                self.event_bus.publish_level({"type": "mic_level", "level": norm_level})
+
             if self.vad.is_speech_active or vad_result.is_speech:
                 speech_frames.append(frame)
 
@@ -421,10 +450,13 @@ class AssistantOrchestrator:
 
         # 3. Transcribe speech if collected
         if speech_frames:
+            self.set_state(AssistantState.TRANSCRIBING)
             audio_bytes = b"".join(speech_frames)
             try:
                 transcription = self.stt.transcribe(audio_bytes).strip().lower()
                 logger.info(f"Confirmation response transcription: '{transcription}'")
+                if self.event_bus:
+                    self.event_bus.publish({"type": "user_text", "text": transcription})
 
                 positive_patterns = [
                     r"\byes\b", r"\byeah\b", r"\byep\b", r"\bsure\b",
@@ -614,7 +646,7 @@ class AssistantOrchestrator:
             # 4. Stream or synthesize sentences
             if self.enable_voice_output:
                 # Do NOT switch to SPEAKING yet: stay in THINKING until first audio actually plays
-                audio_play_queue: queue.Queue[Path | None] = queue.Queue()
+                audio_play_queue: queue.Queue[tuple[Path | None, str, list[float]] | None] = queue.Queue()
 
                 def _synthesis_worker() -> None:
                     try:
@@ -650,7 +682,13 @@ class AssistantOrchestrator:
                             # Synthesize sentence in background thread
                             try:
                                 audio_path = self.tts.synthesize(clean_sentence)
-                                audio_play_queue.put(audio_path)
+                                envelope: list[float] = []
+                                if audio_path and Path(audio_path).is_file():
+                                    try:
+                                        envelope = compute_audio_envelope(audio_path, interval_ms=50)
+                                    except Exception:
+                                        envelope = []
+                                audio_play_queue.put((audio_path, clean_sentence, envelope))
                             except Exception as e:
                                 logger.warning(f"Failed to synthesize sentence '{clean_sentence}': {e}")
                     finally:
@@ -666,14 +704,16 @@ class AssistantOrchestrator:
                 # Play synthesized audio chunks in order from the queue
                 while not self._stop_event.is_set():
                     try:
-                        audio_path = audio_play_queue.get(timeout=0.2)
+                        item = audio_play_queue.get(timeout=0.2)
                     except queue.Empty:
                         if not synth_thread.is_alive():
                             break
                         continue
 
-                    if audio_path is None or self._stop_event.is_set():
+                    if item is None or self._stop_event.is_set():
                         break
+
+                    audio_path, clean_sentence, envelope = item
 
                     try:
                         # Switch to SPEAKING and mute mic at the moment first audio begins playing
@@ -682,7 +722,20 @@ class AssistantOrchestrator:
                             self.set_state(AssistantState.SPEAKING)
                             self.capture.mute()
 
-                        self.player.play(audio_path, blocking=True, auto_cleanup=True)
+                        if self.event_bus:
+                            if envelope:
+                                self.event_bus.publish({
+                                    "type": "speech_envelope",
+                                    "values": envelope,
+                                    "interval_ms": 50,
+                                })
+                            self.event_bus.publish({
+                                "type": "assistant_text",
+                                "text": clean_sentence,
+                            })
+
+                        if audio_path:
+                            self.player.play(audio_path, blocking=True, auto_cleanup=True)
                     except Exception as e:
                         logger.warning(f"Failed to play synthesized audio '{audio_path}': {e}")
 
@@ -706,6 +759,11 @@ class AssistantOrchestrator:
                                 self.on_response_sentence(clean_sentence)
                             except Exception as e:
                                 logger.debug(f"Error in on_response_sentence callback: {e}")
+                        if self.event_bus:
+                            self.event_bus.publish({
+                                "type": "assistant_text",
+                                "text": clean_sentence,
+                            })
 
             # Timing log: one INFO line per turn with milliseconds for:
             # - end of speech to transcript

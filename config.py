@@ -128,6 +128,11 @@ class Settings:
         default_factory=lambda: _get_env_bool("REQUIRE_CONFIRMATION_FOR_ACTIONS", True)
     )
 
+    # Visual HUD Interface
+    enable_hud: bool = field(default_factory=lambda: _get_env_bool("ENABLE_HUD", True))
+    hud_port: int = field(default_factory=lambda: _get_env_int("HUD_PORT", 8765))
+    hud_theme: str = field(default_factory=lambda: _get_env_str("HUD_THEME", "iris").lower())
+
     # Logging
     log_level: str = field(default_factory=lambda: _get_env_str("LOG_LEVEL", "INFO").upper())
     log_file_path: Path = field(default_factory=lambda: LOGS_DIR / "jarvis.log")
