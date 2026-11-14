@@ -9,6 +9,8 @@ import re
 
 # Punctuation that marks the boundary of a spoken sentence
 _SENTENCE_END_RE = re.compile(r'([.?!]+(?:\s+|\n+|$))')
+# Extended boundary for the first chunk to start speech sooner on clauses
+_FIRST_CHUNK_RE = re.compile(r'([.?!,;]+(?:\s+|\n+|$))')
 
 # Common abbreviations to avoid premature sentence splits
 _ABBREVIATIONS = {
@@ -21,11 +23,13 @@ class SentenceStreamBufferer:
     """
     Buffers streaming token chunks and yields complete sentences.
     Preserves natural sentence boundaries for smooth TTS prosody.
+    Emits the first chunk early at a comma or semicolon once it contains >= 6 words.
     """
 
     def __init__(self, min_sentence_chars: int = 10) -> None:
         self._buffer: list[str] = []
         self._min_sentence_chars = min_sentence_chars
+        self._first_chunk_emitted = False
 
     def add_token(self, token: str) -> list[str]:
         """
@@ -42,20 +46,34 @@ class SentenceStreamBufferer:
         search_pos = 0
 
         while True:
-            match = _SENTENCE_END_RE.search(current_text, search_pos)
+            regex = _SENTENCE_END_RE if self._first_chunk_emitted else _FIRST_CHUNK_RE
+            match = regex.search(current_text, search_pos)
             if not match:
                 break
 
+            delim = match.group(1).strip()
             end_pos = match.end()
             candidate = current_text[:end_pos].strip()
 
-            # Check if this boundary was caused by an abbreviation or decimal number
             words = candidate.split()
+
+            # For the first chunk only: emit early at comma or semicolon if >= 6 words
+            if not self._first_chunk_emitted and any(c in delim for c in ",;"):
+                if len(words) >= 6:
+                    completed_sentences.append(candidate)
+                    self._first_chunk_emitted = True
+                    current_text = current_text[end_pos:].lstrip()
+                    search_pos = 0
+                    continue
+                else:
+                    search_pos = end_pos
+                    continue
+
+            # Check if this boundary was caused by an abbreviation or decimal number
             last_word = words[-1].lower() if words else ""
 
             # Check for abbreviation (e.g. "Dr.")
             if last_word in _ABBREVIATIONS:
-                # Do not split on this abbreviation; search further in current text
                 search_pos = end_pos
                 continue
 
@@ -67,6 +85,7 @@ class SentenceStreamBufferer:
             # Valid sentence completed
             if len(candidate) >= self._min_sentence_chars or any(p in candidate for p in ".?!"):
                 completed_sentences.append(candidate)
+                self._first_chunk_emitted = True
                 # Remainder of text becomes new current_text
                 current_text = current_text[end_pos:].lstrip()
                 search_pos = 0

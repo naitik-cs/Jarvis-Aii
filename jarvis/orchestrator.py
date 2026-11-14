@@ -23,7 +23,12 @@ from jarvis.llm.ollama_client import OllamaClient
 from jarvis.llm.stream_buffer import SentenceStreamBufferer
 from jarvis.stt.base import BaseSTT
 from jarvis.stt.whisper_engine import FasterWhisperEngine
-from jarvis.tools.intent import get_matching_tool_names
+from jarvis.tools.intent import (
+    FastPathDecision,
+    filter_system_metrics,
+    get_matching_tool_names,
+    resolve_fast_path,
+)
 from jarvis.tools.registry import ToolRegistry, default_registry
 from jarvis.tools.safety import default_console_confirmation_handler
 from jarvis.tts.manager import TTSManager
@@ -255,10 +260,14 @@ class AssistantOrchestrator:
                 # Diagnostic: log speech onset once when speech becomes active
                 if self.vad.is_speech_active and not speech_onset_logged:
                     speech_onset_logged = True
-                    logger.info(
-                        f"VAD speech onset detected (Frame RMS: {vad_result.rms:.1f} >= "
-                        f"threshold {self.vad.speech_threshold_rms:.1f})."
-                    )
+                    if self.vad.using_silero:
+                        det_info = (
+                            f"Silero VAD (prob={vad_result.speech_probability:.3f} >= "
+                            f"threshold {self.vad.silero_threshold:.2f}, RMS: {vad_result.rms:.1f})"
+                        )
+                    else:
+                        det_info = f"RMS Energy (RMS: {vad_result.rms:.1f} >= threshold {self.vad.speech_threshold_rms:.1f})"
+                    logger.info(f"VAD speech onset detected via {det_info}.")
 
                 # Check if silence endpointing occurred
                 if vad_result.is_endpoint:
@@ -467,84 +476,144 @@ class AssistantOrchestrator:
         t_first_audio: float | None = None
 
         try:
-            # 1. Build conversational context with long-term memory & history
-            messages = self.context.build_prompt_messages(clean_prompt)
+            # 1. Fast Path for Unambiguous Commands (Direct execution without prior LLM call)
+            fast_decision = resolve_fast_path(clean_prompt)
+            if fast_decision and not fast_decision.needs_llm_summary:
+                logger.info(
+                    f"Fast path match for '{clean_prompt}': executing '{fast_decision.tool_name}' "
+                    f"with args: {fast_decision.arguments}"
+                )
+                self.set_state(AssistantState.TOOL_EXECUTION)
+                tool_output = self.registry.execute(
+                    tool_name=fast_decision.tool_name,
+                    arguments=fast_decision.arguments,
+                    confirmation_handler=self.confirmation_handler,
+                )
+                if self.on_tool_executed:
+                    try:
+                        self.on_tool_executed(fast_decision.tool_name, fast_decision.arguments, tool_output)
+                    except Exception as e:
+                        logger.debug(f"Error in on_tool_executed callback: {e}")
 
-            # 2. Intent-based tool filtering
-            # Only attach tool schemas when the prompt matches an approved intent
-            matching_tool_names = get_matching_tool_names(clean_prompt)
-            tool_schemas = self.registry.get_tool_schemas_for_llm(tool_names=matching_tool_names) if matching_tool_names else []
+                if fast_decision.response_filter:
+                    final_text = filter_system_metrics(tool_output, fast_decision.response_filter)
+                else:
+                    final_text = tool_output
 
-            # 3. Stream from Ollama with single-call optimization
-            if tool_schemas:
-                stream_iter = self.ollama.stream_chat(messages=messages, tools=tool_schemas)
-                first_event = None
-                for event in stream_iter:
-                    first_event = event
-                    break
+                sentence_stream = [final_text]
 
-                if first_event and first_event[0] == "tool_calls":
-                    # Tool call requested by model
-                    tool_calls = first_event[1]
-                    self.set_state(AssistantState.TOOL_EXECUTION)
-                    messages.append({
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": tool_calls,
-                    })
+            elif fast_decision and fast_decision.needs_llm_summary:
+                logger.info(
+                    f"Fast path web search for '{clean_prompt}': executing 'web_search' "
+                    f"with args: {fast_decision.arguments}"
+                )
+                self.set_state(AssistantState.TOOL_EXECUTION)
+                tool_output = self.registry.execute(
+                    tool_name="web_search",
+                    arguments=fast_decision.arguments,
+                    confirmation_handler=self.confirmation_handler,
+                )
+                if self.on_tool_executed:
+                    try:
+                        self.on_tool_executed("web_search", fast_decision.arguments, tool_output)
+                    except Exception as e:
+                        logger.debug(f"Error in on_tool_executed callback: {e}")
 
-                    for tc in tool_calls:
-                        fn = tc.get("function", {})
-                        t_name = fn.get("name", "")
-                        t_args = fn.get("arguments", {})
-                        if isinstance(t_args, str):
-                            try:
-                                t_args = json.loads(t_args)
-                            except Exception:
-                                t_args = {}
+                # One Llama call to summarize search results
+                messages = self.context.build_prompt_messages(clean_prompt)
+                messages.append({"role": "tool", "content": tool_output})
+                messages.append({
+                    "role": "user",
+                    "content": f"Briefly summarize the search results for: '{clean_prompt}'. Be concise and direct.",
+                })
+                sentence_stream = self.ollama.stream_sentences(messages=messages)
 
-                        logger.info(f"Executing tool '{t_name}' with args: {t_args}")
-                        tool_output = self.registry.execute(
-                            tool_name=t_name,
-                            arguments=t_args,
-                            confirmation_handler=self.confirmation_handler,
-                        )
+            else:
+                # 2. Build conversational context with long-term memory & history
+                messages = self.context.build_prompt_messages(clean_prompt)
 
-                        if self.on_tool_executed:
-                            try:
-                                self.on_tool_executed(t_name, t_args, tool_output)
-                            except Exception as e:
-                                logger.debug(f"Error in on_tool_executed callback: {e}")
+                # 3. Intent-based tool filtering
+                matching_tool_names = get_matching_tool_names(clean_prompt)
+                tool_schemas = self.registry.get_tool_schemas_for_llm(tool_names=matching_tool_names) if matching_tool_names else []
 
+                # 4. Stream from Ollama with single-call optimization
+                if tool_schemas:
+                    stream_iter = self.ollama.stream_chat(messages=messages, tools=tool_schemas)
+                    first_event = None
+                    for event in stream_iter:
+                        first_event = event
+                        break
+
+                    if first_event and first_event[0] == "tool_calls":
+                        # Tool call requested by model
+                        tool_calls = first_event[1]
+                        self.set_state(AssistantState.TOOL_EXECUTION)
                         messages.append({
-                            "role": "tool",
-                            "content": tool_output,
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": tool_calls,
                         })
 
-                    # Second streaming call after tool execution
-                    sentence_stream = self.ollama.stream_sentences(messages=messages)
-                elif first_event and first_event[0] == "token":
-                    # Direct conversational tokens from the first streaming call (no regeneration)
-                    def _token_gen():
-                        yield first_event[1]
-                        for next_type, next_val in stream_iter:
-                            if next_type == "token":
-                                yield next_val
+                        tool_outputs: list[str] = []
+                        has_web_search = False
+                        for tc in tool_calls:
+                            fn = tc.get("function", {})
+                            t_name = fn.get("name", "")
+                            t_args = fn.get("arguments", {})
+                            if isinstance(t_args, str):
+                                try:
+                                    t_args = json.loads(t_args)
+                                except Exception:
+                                    t_args = {}
 
-                    bufferer = SentenceStreamBufferer()
-                    sentence_stream = bufferer.stream_sentences(_token_gen())
+                            logger.info(f"Executing tool '{t_name}' with args: {t_args}")
+                            tool_output = self.registry.execute(
+                                tool_name=t_name,
+                                arguments=t_args,
+                                confirmation_handler=self.confirmation_handler,
+                            )
+
+                            if self.on_tool_executed:
+                                try:
+                                    self.on_tool_executed(t_name, t_args, tool_output)
+                                except Exception as e:
+                                    logger.debug(f"Error in on_tool_executed callback: {e}")
+
+                            tool_outputs.append(tool_output)
+                            if t_name == "web_search":
+                                has_web_search = True
+
+                            messages.append({
+                                "role": "tool",
+                                "content": tool_output,
+                            })
+
+                        # Rule 2: Only web_search results go back to Llama for a summary.
+                        # For every other tool, speak the tool's own output sentence directly.
+                        if has_web_search:
+                            sentence_stream = self.ollama.stream_sentences(messages=messages)
+                        else:
+                            sentence_stream = [out for out in tool_outputs if out.strip()]
+
+                    elif first_event and first_event[0] == "token":
+                        # Direct conversational tokens from the first streaming call (no regeneration)
+                        def _token_gen():
+                            yield first_event[1]
+                            for next_type, next_val in stream_iter:
+                                if next_type == "token":
+                                    yield next_val
+
+                        bufferer = SentenceStreamBufferer()
+                        sentence_stream = bufferer.stream_sentences(_token_gen())
+                    else:
+                        sentence_stream = []
                 else:
-                    sentence_stream = []
-            else:
-                # No tool schemas attached; single streaming call
-                sentence_stream = self.ollama.stream_sentences(messages=messages)
+                    # No tool schemas attached; single streaming call
+                    sentence_stream = self.ollama.stream_sentences(messages=messages)
 
             # 4. Stream or synthesize sentences
             if self.enable_voice_output:
-                self.set_state(AssistantState.SPEAKING)
-                # Mute mic capture before generating speech (Acoustic Echo Barrier)
-                self.capture.mute()
-
+                # Do NOT switch to SPEAKING yet: stay in THINKING until first audio actually plays
                 audio_play_queue: queue.Queue[Path | None] = queue.Queue()
 
                 def _synthesis_worker() -> None:
@@ -607,18 +676,23 @@ class AssistantOrchestrator:
                         break
 
                     try:
+                        # Switch to SPEAKING and mute mic at the moment first audio begins playing
                         if t_first_audio is None:
                             t_first_audio = time.perf_counter()
+                            self.set_state(AssistantState.SPEAKING)
+                            self.capture.mute()
+
                         self.player.play(audio_path, blocking=True, auto_cleanup=True)
                     except Exception as e:
                         logger.warning(f"Failed to play synthesized audio '{audio_path}': {e}")
 
                 synth_thread.join(timeout=2.0)
 
-                # Enforce Acoustic Echo Cooldown after speech ends
-                self.set_state(AssistantState.COOLDOWN)
-                self.capture.unmute(cooldown_ms=self.cooldown_ms)
-                time.sleep(self.cooldown_ms / 1000.0)
+                # Enforce Acoustic Echo Cooldown after speech ends if audio was played
+                if t_first_audio is not None:
+                    self.set_state(AssistantState.COOLDOWN)
+                    self.capture.unmute(cooldown_ms=self.cooldown_ms)
+                    time.sleep(self.cooldown_ms / 1000.0)
 
             else:
                 for sentence in sentence_stream:
@@ -635,16 +709,22 @@ class AssistantOrchestrator:
 
             # Timing log: one INFO line per turn with milliseconds for:
             # - end of speech to transcript
-            # - transcript to first sentence from Llama
+            # - transcript to first sentence
             # - first sentence to first audio
+            # - Ollama prompt_eval_duration and eval_duration
             if timing_tracker and timing_tracker.get("transcript_ready_time") and t_first_sentence:
                 ms_stt = timing_tracker.get("ms_stt", 0)
                 ms_llm = int((t_first_sentence - timing_tracker["transcript_ready_time"]) * 1000)
                 ms_tts = int((t_first_audio - t_first_sentence) * 1000) if t_first_audio else 0
+                perf = getattr(self.ollama, "last_perf", {})
+                p_eval_ms = perf.get("prompt_eval_ms", 0)
+                eval_ms = perf.get("eval_ms", 0)
                 logger.info(
                     f"[Turn Latency] End of speech to transcript: {ms_stt}ms | "
                     f"Transcript to first sentence: {ms_llm}ms | "
-                    f"First sentence to first audio: {ms_tts}ms"
+                    f"First sentence to first audio: {ms_tts}ms | "
+                    f"Ollama prompt eval: {p_eval_ms}ms | "
+                    f"Ollama eval: {eval_ms}ms"
                 )
 
             # 5. Record conversational turns in SQLite memory

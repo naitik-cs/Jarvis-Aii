@@ -101,6 +101,13 @@ class Settings:
     stt_model_size: str = field(default_factory=lambda: _get_env_str("STT_MODEL_SIZE", "base.en"))
     stt_device: str = field(default_factory=lambda: _get_env_str("STT_DEVICE", "cpu"))
     stt_compute_type: str = field(default_factory=lambda: _get_env_str("STT_COMPUTE_TYPE", "int8"))
+    stt_beam_size: int = field(default_factory=lambda: _get_env_int("STT_BEAM_SIZE", 3))
+    stt_hotwords: str = field(
+        default_factory=lambda: _get_env_str(
+            "STT_HOTWORDS",
+            "Jarvis, time, date, battery level, CPU usage, memory, volume, percent, search the web, remember, notepad, calculator, calc, vscode, code, browser, edge, explorer, paint",
+        )
+    )
 
     # Wake Word
     wake_word: str = field(default_factory=lambda: _get_env_str("WAKE_WORD", "hey jarvis").lower())

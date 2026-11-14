@@ -39,11 +39,15 @@ class FasterWhisperEngine(BaseSTT):
         device: str | None = None,
         compute_type: str | None = None,
         auto_download: bool = False,
+        beam_size: int | None = None,
+        hotwords: str | None = None,
     ) -> None:
         self._model_size = model_size or settings.stt_model_size
         self._device = device or settings.stt_device
         self._compute_type = compute_type or settings.stt_compute_type
         self._auto_download = auto_download
+        self._beam_size = beam_size if beam_size is not None else settings.stt_beam_size
+        self._hotwords = hotwords if hotwords is not None else settings.stt_hotwords
 
         self._model_dir = settings.models_dir / "whisper"
         self._model_dir.mkdir(parents=True, exist_ok=True)
@@ -171,10 +175,11 @@ class FasterWhisperEngine(BaseSTT):
                 segments, info = self._model.transcribe(
                     audio_array,
                     language="en",
-                    beam_size=1,
+                    beam_size=self._beam_size,
                     temperature=0.0,
                     vad_filter=True,
                     condition_on_previous_text=False,
+                    hotwords=self._hotwords,
                 )
 
                 transcript_parts: list[str] = []

@@ -234,6 +234,58 @@ def test_intent_matcher_selective_exposure() -> bool:
     return True
 
 
+def test_fuzzy_intent_matching_and_fast_path() -> bool:
+    """Verifies fuzzy matching for read-only intents and strict matching for app/volume."""
+    print("-> [Unit Test] Verifying fuzzy matching for read-only intents and strict app/volume...")
+    from jarvis.tools.intent import filter_system_metrics, resolve_fast_path
+
+    # 1. Fuzzy match for time recognition errors
+    dec_time = resolve_fast_path("Watch time is it?")
+    assert dec_time is not None
+    assert dec_time.tool_name == "get_system_time"
+
+    # 2. Fuzzy match for battery recognition errors
+    dec_bat = resolve_fast_path("What's the better level?")
+    assert dec_bat is not None
+    assert dec_bat.tool_name == "get_system_metrics"
+    assert dec_bat.response_filter == "battery"
+
+    # 3. CPU and memory
+    dec_cpu = resolve_fast_path("CPU usage")
+    assert dec_cpu is not None
+    assert dec_cpu.response_filter == "cpu"
+
+    dec_mem = resolve_fast_path("How much memory is used")
+    assert dec_mem is not None
+    assert dec_mem.response_filter == "memory"
+
+    # 4. Strict app launching (never fuzzy match)
+    assert resolve_fast_path("open notepad") is not None
+    assert resolve_fast_path("open note") is None
+    assert resolve_fast_path("launch calculator") is not None
+    assert resolve_fast_path("launch calc") is not None
+    assert resolve_fast_path("launch calculate") is None
+
+    # 5. Strict volume (never fuzzy match)
+    assert resolve_fast_path("set volume to 75") is not None
+    assert resolve_fast_path("set volume to loud") is None
+    assert resolve_fast_path("set volume to 120") is None
+
+    # 6. Place mentioned in time query goes to Llama (None)
+    assert resolve_fast_path("What time is it in Tokyo?") is None
+    assert resolve_fast_path("What time is it in London?") is None
+
+    # 7. filter_system_metrics verifies metric isolation
+    sample_metrics = "CPU usage is at 12.0%. RAM usage is 40.0% (6.4 GB of 16.0 GB). Battery is at 95% (plugged in)."
+    assert filter_system_metrics(sample_metrics, "battery") == "Battery is at 95% (plugged in)."
+    assert filter_system_metrics(sample_metrics, "cpu") == "CPU usage is at 12.0%."
+    assert filter_system_metrics(sample_metrics, "memory") == "RAM usage is 40.0% (6.4 GB of 16.0 GB)."
+    assert filter_system_metrics(sample_metrics, None) == sample_metrics
+
+    print("   [PASS] Fuzzy matching for read-only intents and strict app/volume gating verified.")
+    return True
+
+
 def test_offline_mode_blocks_web_search() -> bool:
     """Verifies that web_search tool is blocked when running in offline mode."""
     print("-> [Unit Test] Verifying offline mode blocks web search...")
@@ -297,6 +349,7 @@ def run_all_tests() -> bool:
         test_web_search_requires_hybrid_and_flag,
         test_get_user_fact_excluded_from_llm_schemas,
         test_intent_matcher_selective_exposure,
+        test_fuzzy_intent_matching_and_fast_path,
         test_offline_mode_blocks_web_search,
         test_read_only_tools_execution,
         test_web_search_preserves_warning_filters,

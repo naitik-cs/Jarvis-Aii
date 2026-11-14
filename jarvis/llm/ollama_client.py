@@ -40,6 +40,7 @@ class OllamaClient:
         self.timeout = timeout_seconds or settings.ollama_timeout_seconds
         self.keep_alive = keep_alive
         self.num_predict = num_predict
+        self.last_perf: dict[str, int] = {"prompt_eval_ms": 0, "eval_ms": 0}
         self._chat_endpoint = f"{self.base_url}/api/chat"
         self._tags_endpoint = f"{self.base_url}/api/tags"
 
@@ -135,6 +136,12 @@ class OllamaClient:
                             yield token
 
                         if data.get("done", False):
+                            p_eval_ns = data.get("prompt_eval_duration")
+                            eval_ns = data.get("eval_duration")
+                            self.last_perf = {
+                                "prompt_eval_ms": int(p_eval_ns / 1_000_000) if p_eval_ns is not None else 0,
+                                "eval_ms": int(eval_ns / 1_000_000) if eval_ns is not None else 0,
+                            }
                             break
 
         except httpx.ConnectError as e:
@@ -221,6 +228,12 @@ class OllamaClient:
                 if res.status_code != 200:
                     raise OllamaError(f"Ollama returned HTTP {res.status_code}: {res.text}")
                 data = res.json()
+                p_eval_ns = data.get("prompt_eval_duration")
+                eval_ns = data.get("eval_duration")
+                self.last_perf = {
+                    "prompt_eval_ms": int(p_eval_ns / 1_000_000) if p_eval_ns is not None else 0,
+                    "eval_ms": int(eval_ns / 1_000_000) if eval_ns is not None else 0,
+                }
                 return data.get("message", {})
         except httpx.ConnectError as e:
             msg = f"Cannot connect to Ollama at {self.base_url}."
@@ -286,6 +299,12 @@ class OllamaClient:
                             yield ("token", token)
 
                         if data.get("done", False):
+                            p_eval_ns = data.get("prompt_eval_duration")
+                            eval_ns = data.get("eval_duration")
+                            self.last_perf = {
+                                "prompt_eval_ms": int(p_eval_ns / 1_000_000) if p_eval_ns is not None else 0,
+                                "eval_ms": int(eval_ns / 1_000_000) if eval_ns is not None else 0,
+                            }
                             break
         except httpx.ConnectError as e:
             msg = f"Cannot connect to Ollama at {self.base_url}."

@@ -7,7 +7,7 @@ and graceful error recovery without requiring live microphone or internet connec
 from pathlib import Path
 import sys
 import time
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, PropertyMock, call, patch
 
 from jarvis.audio.capture import AudioCapture
 from jarvis.audio.player import AudioPlayer
@@ -123,38 +123,42 @@ def test_process_text_input_conversational() -> bool:
 
 
 def test_process_text_input_tool_execution() -> bool:
-    """Verifies that tool calls returned by Ollama are intercepted, executed safely, and fed back."""
+    """Verifies that web_search tool calls returned by Ollama are executed and fed back for summary."""
     print("-> [Unit Test] Verifying tool execution interception in reasoning pipeline...")
     orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
 
-    # Mock Ollama stream_chat to return a tool call for get_system_time
+    # Use a query mentioning a location so it routes to Ollama rather than fast-path
+    # Mock Ollama stream_chat to return a tool call for web_search
     mocks["ollama"].stream_chat.return_value = [
         (
             "tool_calls",
             [
                 {
                     "function": {
-                        "name": "get_system_time",
-                        "arguments": {},
+                        "name": "web_search",
+                        "arguments": {"query": "current time in Tokyo"},
                     }
                 }
             ],
         )
     ]
-    # Mock final Ollama streaming response after tool output is injected
-    mocks["ollama"].stream_sentences.return_value = ["The current time is 2:30 PM."]
+    # Mock final Ollama streaming response after web search output is injected
+    mocks["ollama"].stream_sentences.return_value = ["The current time in Tokyo is 2:30 AM."]
 
     tool_runs: list[tuple[str, str]] = []
     orchestrator.on_tool_executed = lambda name, args, res: tool_runs.append((name, res))
 
-    response = orchestrator.process_text_input("what time is it?")
+    orchestrator.registry.is_offline = False
+    with patch.object(ToolRegistry, "enable_web_search", new_callable=PropertyMock, return_value=True), \
+         patch("jarvis.tools.web_search.web_search", return_value="Search result: Tokyo time is 2:30 AM"):
+
+        response = orchestrator.process_text_input("what is the time in Tokyo right now?")
 
     assert len(tool_runs) == 1
-    assert tool_runs[0][0] == "get_system_time"
-    assert "current system time is" in tool_runs[0][1]
-    assert response == "The current time is 2:30 PM."
+    assert tool_runs[0][0] == "web_search"
+    assert response == "The current time in Tokyo is 2:30 AM."
 
-    print("   [PASS] Ollama tool call successfully intercepted, executed, and completed.")
+    print("   [PASS] Ollama web_search tool call successfully intercepted, executed, and summarized.")
     return True
 
 
@@ -395,7 +399,7 @@ def test_single_streaming_direct_response_no_regeneration() -> bool:
     print("-> [Unit Test] Verifying single streaming LLM call with no tool call...")
     orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
 
-    # User asks a query matching intent 'time'
+    # User asks a query matching intent 'time' that mentions places, routing to Ollama stream_chat
     # stream_chat directly yields text tokens
     mocks["ollama"].stream_chat.return_value = [
         ("token", "It "),
@@ -404,7 +408,7 @@ def test_single_streaming_direct_response_no_regeneration() -> bool:
     ]
     mocks["tts"].synthesize.return_value = Path("dummy.wav")
 
-    response = orchestrator.process_text_input("what is the current time?")
+    response = orchestrator.process_text_input("what is the time in Tokyo right now?")
 
     assert "It is currently 3 PM." in response
     # CRITICAL: Verify NO second call to stream_sentences was made!
@@ -514,6 +518,164 @@ def test_turn_latency_logging() -> bool:
     return True
 
 
+def test_fast_path_unambiguous_commands() -> bool:
+    """Verifies fast path executes unambiguous plain commands with zero prior Llama calls."""
+    print("-> [Unit Test] Verifying fast path execution for unambiguous commands...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
+
+    # 1. "Watch time is it?" -> executes get_system_time, speaks output as is, zero Llama calls
+    res_time = orchestrator.process_text_input("Watch time is it?")
+    assert "current system time is" in res_time.lower()
+    assert mocks["ollama"].stream_chat.call_count == 0
+    assert mocks["ollama"].stream_sentences.call_count == 0
+
+    # 2. "What's the better level?" -> executes get_system_metrics, speaks only battery part
+    with patch("jarvis.tools.system_control.psutil.sensors_battery") as mock_bat:
+        mock_battery_obj = MagicMock(percent=88.0, power_plugged=True)
+        mock_bat.return_value = mock_battery_obj
+
+        res_battery = orchestrator.process_text_input("What's the better level?")
+        assert "battery is at 88%" in res_battery.lower()
+        # Must only speak the battery part!
+        assert "cpu usage" not in res_battery.lower()
+        assert "ram usage" not in res_battery.lower()
+        assert mocks["ollama"].stream_chat.call_count == 0
+        assert mocks["ollama"].stream_sentences.call_count == 0
+
+    # 3. "CPU usage" -> executes get_system_metrics, speaks only CPU part
+    res_cpu = orchestrator.process_text_input("CPU usage")
+    assert "cpu usage is at" in res_cpu.lower()
+    assert "battery is at" not in res_cpu.lower()
+    assert "ram usage" not in res_cpu.lower()
+
+    # 4. "How much memory is used" -> executes get_system_metrics, speaks only RAM part
+    res_mem = orchestrator.process_text_input("How much memory is used")
+    assert "ram usage" in res_mem.lower()
+    assert "cpu usage" not in res_mem.lower()
+
+    # 5. "Open notepad" -> executes launch_approved_app with notepad, bypasses LLM
+    with patch("jarvis.tools.system_control.subprocess.Popen") as mock_popen, \
+         patch("jarvis.tools.system_control.resolve_executable_path", return_value="C:\\Windows\\notepad.exe"):
+        orchestrator.confirmation_handler = lambda desc: True
+        res_app = orchestrator.process_text_input("open notepad")
+        assert "successfully launched notepad" in res_app.lower()
+        assert mock_popen.called
+        assert mocks["ollama"].stream_chat.call_count == 0
+
+    # 6. "Set volume to 50" -> executes set_system_volume with level=50, bypasses LLM
+    with patch("jarvis.tools.system_control.set_system_volume", return_value="System volume adjusted to 50%"):
+        orchestrator.confirmation_handler = lambda desc: True
+        res_vol = orchestrator.process_text_input("set volume to 50")
+        assert "volume adjusted to 50%" in res_vol.lower()
+        assert mocks["ollama"].stream_chat.call_count == 0
+
+    # 7. "Search the web for python 3.14" -> executes web_search + one Llama summary call
+    mocks["ollama"].stream_sentences.return_value = ["Python 3.14 includes deferred evaluation."]
+    orchestrator.registry.is_offline = False
+    with patch.object(ToolRegistry, "enable_web_search", new_callable=PropertyMock, return_value=True), \
+         patch("jarvis.tools.web_search.web_search", return_value="Python 3.14 release notes"):
+        res_search = orchestrator.process_text_input("Search the web for python 3.14")
+        assert "Python 3.14 includes deferred evaluation." in res_search
+        assert mocks["ollama"].stream_sentences.call_count == 1
+
+    # 8. "What time is it in Tokyo?" -> place mentioned, NOT fast path, routes to LLM
+    mocks["ollama"].stream_chat.return_value = [("token", "It is 2 AM in Tokyo.")]
+    res_tokyo = orchestrator.process_text_input("What time is it in Tokyo?")
+    assert "Tokyo" in res_tokyo
+
+    print("   [PASS] Fast path unambiguous commands executed with zero LLM calls and correct filtering.")
+    return True
+
+
+def test_llama_tool_call_non_web_speaks_tool_output_directly() -> bool:
+    """Verifies that non-web tool calls from Llama speak the tool output directly without a second Llama call."""
+    print("-> [Unit Test] Verifying non-web tool calls speak output directly without second LLM call...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
+
+    mocks["ollama"].stream_chat.return_value = [
+        (
+            "tool_calls",
+            [
+                {
+                    "function": {
+                        "name": "get_system_time",
+                        "arguments": {},
+                    }
+                }
+            ],
+        )
+    ]
+
+    response = orchestrator.process_text_input("Tell me what time it is right now in the system")
+
+    assert "current system time is" in response.lower()
+    # CRITICAL: Verify NO second call to stream_sentences was made for non-web tool!
+    assert mocks["ollama"].stream_sentences.call_count == 0, (
+        "Non-web tool must speak tool output directly without a second Llama call"
+    )
+
+    print("   [PASS] Non-web tool calls speak tool output directly with zero fact loss.")
+    return True
+
+
+def test_early_comma_semicolon_emission_in_bufferer() -> bool:
+    """Verifies that SentenceStreamBufferer emits at comma/semicolon when word count >= 6 on first chunk."""
+    print("-> [Unit Test] Verifying SentenceStreamBufferer early comma/semicolon emission...")
+    from jarvis.llm.stream_buffer import SentenceStreamBufferer
+
+    # 1. Comma with >= 6 words emits immediately on first chunk
+    buf1 = SentenceStreamBufferer()
+    tokens1 = ["Sure,", " I", " can", " definitely", " help", " you", " with", " that,", " because", " it", " is", " easy."]
+    out1 = []
+    for tok in tokens1:
+        out1.extend(buf1.add_token(tok))
+    out1.extend(buf1.flush())
+
+    assert len(out1) == 2
+    assert out1[0] == "Sure, I can definitely help you with that,"
+    assert out1[1] == "because it is easy."
+
+    # 2. Comma with < 6 words does NOT split prematurely
+    buf2 = SentenceStreamBufferer()
+    tokens2 = ["Yes,", " sir.", " How", " are", " you?"]
+    out2 = []
+    for tok in tokens2:
+        out2.extend(buf2.add_token(tok))
+    out2.extend(buf2.flush())
+
+    assert len(out2) == 2
+    assert out2[0] == "Yes, sir."
+    assert out2[1] == "How are you?"
+
+    print("   [PASS] Early comma/semicolon emission verified: starts speaking sooner on long first clauses.")
+    return True
+
+
+def test_thinking_to_speaking_transition_timing() -> bool:
+    """Verifies that orchestrator remains in THINKING until first audio actually begins playing."""
+    print("-> [Unit Test] Verifying state timing: stays in THINKING until first audio starts playing...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
+
+    state_transitions: list[AssistantState] = []
+    orchestrator.on_state_change = lambda old_s, new_s: state_transitions.append(new_s)
+
+    mocks["ollama"].stream_sentences.return_value = ["Hello from JARVIS."]
+    mocks["tts"].synthesize.return_value = Path("dummy.wav")
+
+    orchestrator.process_text_input("status")
+
+    # Verify sequence: THINKING -> SPEAKING -> COOLDOWN -> IDLE
+    assert AssistantState.THINKING in state_transitions
+    idx_thinking = state_transitions.index(AssistantState.THINKING)
+    idx_speaking = state_transitions.index(AssistantState.SPEAKING)
+    idx_cooldown = state_transitions.index(AssistantState.COOLDOWN)
+
+    assert idx_thinking < idx_speaking < idx_cooldown
+
+    print("   [PASS] State timing verified: stays in THINKING until first audio plays, then SPEAKING.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -537,6 +699,10 @@ def run_all_tests() -> bool:
         test_one_breath_command_strips_leading_wake_phrase,
         test_preload_models,
         test_turn_latency_logging,
+        test_fast_path_unambiguous_commands,
+        test_llama_tool_call_non_web_speaks_tool_output_directly,
+        test_early_comma_semicolon_emission_in_bufferer,
+        test_thinking_to_speaking_transition_timing,
     ]
 
     all_passed = True

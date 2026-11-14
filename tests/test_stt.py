@@ -314,8 +314,10 @@ def test_whisper_vad_filter_and_condition_on_previous_text() -> bool:
         assert kwargs.get("condition_on_previous_text") is False, (
             f"condition_on_previous_text must be False, got {kwargs.get('condition_on_previous_text')}"
         )
+        assert kwargs.get("beam_size") == 3, f"beam_size must be 3, got {kwargs.get('beam_size')}"
+        assert "Jarvis" in kwargs.get("hotwords", ""), "hotwords must include vocabulary words"
 
-    print("   [PASS] Whisper transcribe called with vad_filter=True and condition_on_previous_text=False.")
+    print("   [PASS] Whisper transcribe called with vad_filter=True, condition_on_previous_text=False, beam_size=3, and hotwords.")
     return True
 
 
