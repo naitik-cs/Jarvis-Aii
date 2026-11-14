@@ -138,6 +138,8 @@ def run_voice_loop(orchestrator: AssistantOrchestrator) -> None:
             print("[•] Reasoning with Llama 3.2...")
         elif new_s == AssistantState.TOOL_EXECUTION:
             print("[•] Executing allowlisted tool action...")
+        elif new_s == AssistantState.CONFIRMING:
+            print("[•] Awaiting spoken confirmation (Say 'yes' or 'no')...")
         elif new_s == AssistantState.SPEAKING:
             print("[•] Speaking response (Acoustic Echo Barrier active)...")
         elif new_s == AssistantState.IDLE and old_s != AssistantState.IDLE:
@@ -212,6 +214,9 @@ def main() -> None:
                 "  2. Run 'ollama serve' in another terminal.\n"
             )
             sys.exit(1)
+
+        print("[•] Pre-warming LLM into memory (llama3.2 keep-alive 30m)...")
+        ollama_client.warm_up()
 
         enable_voice = not args.no_voice
         orchestrator = AssistantOrchestrator(

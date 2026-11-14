@@ -9,6 +9,7 @@ from enum import Enum
 import json
 from pathlib import Path
 import queue
+import re
 import threading
 import time
 from typing import Any
@@ -19,9 +20,12 @@ from jarvis.audio.player import AudioPlayer
 from jarvis.audio.vad import VoiceActivityDetector
 from jarvis.llm.context_manager import ContextManager
 from jarvis.llm.ollama_client import OllamaClient
+from jarvis.llm.stream_buffer import SentenceStreamBufferer
 from jarvis.stt.base import BaseSTT
 from jarvis.stt.whisper_engine import FasterWhisperEngine
+from jarvis.tools.intent import get_matching_tool_names
 from jarvis.tools.registry import ToolRegistry, default_registry
+from jarvis.tools.safety import default_console_confirmation_handler
 from jarvis.tts.manager import TTSManager
 from jarvis.utils.logger import get_logger
 from jarvis.wake_word.base import BaseWakeWord
@@ -37,6 +41,7 @@ class AssistantState(str, Enum):
     LISTENING = "LISTENING"
     TRANSCRIBING = "TRANSCRIBING"
     THINKING = "THINKING"
+    CONFIRMING = "CONFIRMING"
     TOOL_EXECUTION = "TOOL_EXECUTION"
     SPEAKING = "SPEAKING"
     COOLDOWN = "COOLDOWN"
@@ -70,7 +75,16 @@ class AssistantOrchestrator:
         self.ollama = ollama or OllamaClient()
         self.context = context or ContextManager()
         self.registry = registry or default_registry
+        self.enable_voice_output = enable_voice_output
+        self.play_chime_on_wake = play_chime_on_wake
+        self.cooldown_ms = cooldown_ms
+
         self.confirmation_handler = confirmation_handler
+        if self.confirmation_handler is None:
+            if self.enable_voice_output:
+                self.confirmation_handler = self.spoken_confirmation_handler
+            else:
+                self.confirmation_handler = default_console_confirmation_handler
 
         self.vad = vad or VoiceActivityDetector(
             speech_threshold_rms=settings.vad_speech_threshold_rms,
@@ -79,10 +93,6 @@ class AssistantOrchestrator:
         self.stt = stt or FasterWhisperEngine()
         self.wake_detector = wake_detector or OpenWakeWordDetector()
         self.capture = capture or AudioCapture()
-
-        self.enable_voice_output = enable_voice_output
-        self.play_chime_on_wake = play_chime_on_wake
-        self.cooldown_ms = cooldown_ms
 
         # State management
         self._state = AssistantState.IDLE
@@ -312,10 +322,103 @@ class AssistantOrchestrator:
         # Process the transcribed text through reasoning & speech pipeline
         self.process_text_input(transcript)
 
+    def spoken_confirmation_handler(self, action_description: str) -> bool:
+        """
+        Asks the user for spoken confirmation via TTS, then listens for yes/no
+        using the existing capture, VAD, and STT pipeline.
+        Treats silence, timeout, or anything unclear as NO (declined).
+        """
+        logger.info(f"Initiating spoken confirmation for: {action_description}")
+        prev_state = self.state
+        self.set_state(AssistantState.CONFIRMING)
+
+        prompt_text = "Are you sure you want me to perform this action? Please say yes or no."
+        desc_lower = action_description.lower()
+        if "launch_approved_app" in desc_lower:
+            prompt_text = "Are you sure you want me to launch this application? Please say yes or no."
+            for app in ["notepad", "calculator", "calc", "vscode", "code", "browser", "edge", "explorer", "paint"]:
+                if app in desc_lower:
+                    prompt_text = f"Are you sure you want me to open {app}? Please say yes or no."
+                    break
+        elif "set_system_volume" in desc_lower:
+            prompt_text = "Are you sure you want me to adjust the system volume? Please say yes or no."
+
+        # 1. Speak prompt aloud using TTS
+        try:
+            self.capture.mute()
+            audio_path = self.tts.synthesize(prompt_text)
+            if audio_path and Path(audio_path).is_file():
+                self.player.play(audio_path, blocking=True, auto_cleanup=True)
+        except Exception as e:
+            logger.warning(f"Error speaking confirmation prompt: {e}")
+        finally:
+            # Drain queue and unmute mic with small cooldown
+            time.sleep(0.15)
+            while not self._audio_queue.empty():
+                try:
+                    self._audio_queue.get_nowait()
+                except queue.Empty:
+                    break
+            self.capture.unmute(cooldown_ms=150)
+
+        # 2. Listen for spoken response (VAD + STT)
+        self.vad.reset()
+        speech_frames: list[bytes] = []
+        start_time = time.time()
+        timeout_seconds = 6.0
+        confirmed = False
+
+        while (time.time() - start_time) < timeout_seconds and not self._stop_event.is_set():
+            try:
+                frame = self._audio_queue.get(timeout=0.1)
+            except queue.Empty:
+                continue
+
+            vad_result = self.vad.process_frame(frame)
+            if self.vad.is_speech_active or vad_result.is_speech:
+                speech_frames.append(frame)
+
+            if vad_result.is_endpoint and speech_frames:
+                break
+
+        # 3. Transcribe speech if collected
+        if speech_frames:
+            audio_bytes = b"".join(speech_frames)
+            try:
+                transcription = self.stt.transcribe(audio_bytes).strip().lower()
+                logger.info(f"Confirmation response transcription: '{transcription}'")
+
+                positive_patterns = [
+                    r"\byes\b", r"\byeah\b", r"\byep\b", r"\bsure\b",
+                    r"\bproceed\b", r"\bconfirm\b", r"\baffirmative\b",
+                    r"\bdo it\b", r"\bokay\b", r"\bok\b",
+                ]
+                negative_patterns = [
+                    r"\bno\b", r"\bnope\b", r"\bdon't\b", r"\bcancel\b",
+                    r"\bstop\b", r"\bnegative\b",
+                ]
+
+                has_positive = any(re.search(pat, transcription) for pat in positive_patterns)
+                has_negative = any(re.search(pat, transcription) for pat in negative_patterns)
+
+                if has_positive and not has_negative:
+                    confirmed = True
+            except Exception as e:
+                logger.error(f"Error during confirmation transcription: {e}")
+                confirmed = False
+        else:
+            logger.info("Spoken confirmation timed out with no speech detected.")
+            confirmed = False
+
+        self.set_state(prev_state)
+        logger.info(f"Spoken confirmation result: {confirmed}")
+        return confirmed
+
     def process_text_input(self, user_prompt: str) -> str:
         """
         Processes a user prompt (from voice transcription or direct text input).
-        Handles memory context, safe tool calls, sentence-streaming TTS, and echo cooldown.
+        Handles memory context, intent-filtered safe tool calls, single streaming LLM execution,
+        sentence-streaming TTS, and echo cooldown.
 
         Args:
             user_prompt: The text input from the user.
@@ -335,18 +438,28 @@ class AssistantOrchestrator:
             # 1. Build conversational context with long-term memory & history
             messages = self.context.build_prompt_messages(clean_prompt)
 
-            # 2. Check for tool execution using Ollama function calling
-            tool_schemas = self.registry.get_tool_schemas_for_llm()
-            has_tool_run = False
+            # 2. Intent-based tool filtering
+            # Only attach tool schemas when the prompt matches an approved intent
+            matching_tool_names = get_matching_tool_names(clean_prompt)
+            tool_schemas = self.registry.get_tool_schemas_for_llm(tool_names=matching_tool_names) if matching_tool_names else []
 
+            # 3. Stream from Ollama with single-call optimization
             if tool_schemas:
-                chat_res = self.ollama.chat(messages=messages, tools=tool_schemas)
-                tool_calls = chat_res.get("tool_calls", [])
+                stream_iter = self.ollama.stream_chat(messages=messages, tools=tool_schemas)
+                first_event = None
+                for event in stream_iter:
+                    first_event = event
+                    break
 
-                if tool_calls:
+                if first_event and first_event[0] == "tool_calls":
+                    # Tool call requested by model
+                    tool_calls = first_event[1]
                     self.set_state(AssistantState.TOOL_EXECUTION)
-                    # Append assistant's tool-call message
-                    messages.append(chat_res)
+                    messages.append({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": tool_calls,
+                    })
 
                     for tc in tool_calls:
                         fn = tc.get("function", {})
@@ -371,14 +484,30 @@ class AssistantOrchestrator:
                             except Exception as e:
                                 logger.debug(f"Error in on_tool_executed callback: {e}")
 
-                        # Append tool response
                         messages.append({
                             "role": "tool",
                             "content": tool_output,
                         })
-                    has_tool_run = True
 
-            # 3. Stream or generate final response sentences
+                    # Second streaming call after tool execution
+                    sentence_stream = self.ollama.stream_sentences(messages=messages)
+                elif first_event and first_event[0] == "token":
+                    # Direct conversational tokens from the first streaming call (no regeneration)
+                    def _token_gen():
+                        yield first_event[1]
+                        for next_type, next_val in stream_iter:
+                            if next_type == "token":
+                                yield next_val
+
+                    bufferer = SentenceStreamBufferer()
+                    sentence_stream = bufferer.stream_sentences(_token_gen())
+                else:
+                    sentence_stream = []
+            else:
+                # No tool schemas attached; single streaming call
+                sentence_stream = self.ollama.stream_sentences(messages=messages)
+
+            # 4. Stream or synthesize sentences
             if self.enable_voice_output:
                 self.set_state(AssistantState.SPEAKING)
                 # Mute mic capture before generating speech (Acoustic Echo Barrier)
@@ -398,7 +527,7 @@ class AssistantOrchestrator:
                             pass
 
                     try:
-                        for sentence in self.ollama.stream_sentences(messages=messages):
+                        for sentence in sentence_stream:
                             if self._stop_event.is_set():
                                 break
 
@@ -448,16 +577,21 @@ class AssistantOrchestrator:
 
                 synth_thread.join(timeout=2.0)
 
-                # 4. Enforce Acoustic Echo Cooldown after speech ends
+                # Enforce Acoustic Echo Cooldown after speech ends
                 self.set_state(AssistantState.COOLDOWN)
                 self.capture.unmute(cooldown_ms=self.cooldown_ms)
                 time.sleep(self.cooldown_ms / 1000.0)
 
             else:
-                # Text-only mode: stream tokens or generate response without audio playback
-                full_text = self.ollama.generate_response(messages=messages)
-                full_response_parts.append(full_text)
-                if self.on_response_sentence:
+                for sentence in sentence_stream:
+                    clean_sentence = sentence.strip()
+                    if clean_sentence:
+                        full_response_parts.append(clean_sentence)
+                        if self.on_response_sentence:
+                            try:
+                                self.on_response_sentence(clean_sentence)
+                            except Exception as e:
+                                logger.debug(f"Error in on_response_sentence callback: {e}")
                     try:
                         self.on_response_sentence(full_text)
                     except Exception as e:

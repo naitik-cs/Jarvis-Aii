@@ -32,10 +32,14 @@ class OllamaClient:
         base_url: str | None = None,
         model: str | None = None,
         timeout_seconds: int | None = None,
+        keep_alive: str = "30m",
+        num_predict: int = 120,
     ) -> None:
         self.base_url = (base_url or settings.ollama_base_url).rstrip("/")
         self.model = model or settings.ollama_model
         self.timeout = timeout_seconds or settings.ollama_timeout_seconds
+        self.keep_alive = keep_alive
+        self.num_predict = num_predict
         self._chat_endpoint = f"{self.base_url}/api/chat"
         self._tags_endpoint = f"{self.base_url}/api/tags"
 
@@ -46,6 +50,34 @@ class OllamaClient:
                 res = client.get(self._tags_endpoint)
                 return res.status_code == 200
         except Exception:
+            return False
+
+    def warm_up(self) -> bool:
+        """
+        Sends a minimal fast prompt to Ollama at startup so the model is
+        loaded into memory before the user asks the first question.
+        """
+        logger.info(f"Warming up Ollama model '{self.model}'...")
+        payload = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": 0.0,
+                "num_predict": 1,
+            },
+        }
+        try:
+            with httpx.Client(timeout=float(self.timeout)) as client:
+                res = client.post(self._chat_endpoint, json=payload)
+                if res.status_code == 200:
+                    logger.info(f"Ollama model '{self.model}' loaded and ready.")
+                    return True
+                logger.warning(f"Ollama warm-up returned HTTP {res.status_code}: {res.text}")
+                return False
+        except Exception as e:
+            logger.warning(f"Ollama warm-up failed: {e}")
             return False
 
     def stream_tokens(
@@ -67,8 +99,10 @@ class OllamaClient:
             "model": self.model,
             "messages": messages,
             "stream": True,
+            "keep_alive": self.keep_alive,
             "options": {
                 "temperature": temperature,
+                "num_predict": self.num_predict,
             },
         }
 
@@ -172,8 +206,10 @@ class OllamaClient:
             "model": self.model,
             "messages": messages,
             "stream": False,
+            "keep_alive": self.keep_alive,
             "options": {
                 "temperature": temperature,
+                "num_predict": self.num_predict,
             },
         }
         if tools:
@@ -198,6 +234,71 @@ class OllamaClient:
             if isinstance(e, OllamaError):
                 raise
             msg = f"Unexpected error while communicating with Ollama: {e}"
+            logger.error(msg)
+            raise OllamaError(msg) from e
+
+    def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        temperature: float = 0.7,
+    ) -> Generator[tuple[str, Any], None, None]:
+        """
+        Streams chat events from Ollama with support for optional function calling.
+        Yields either ("tool_calls", list[dict]) or ("token", str).
+        """
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "keep_alive": self.keep_alive,
+            "options": {
+                "temperature": temperature,
+                "num_predict": self.num_predict,
+            },
+        }
+        if tools:
+            payload["tools"] = tools
+
+        try:
+            with httpx.Client(timeout=float(self.timeout)) as client:
+                with client.stream("POST", self._chat_endpoint, json=payload) as response:
+                    if response.status_code != 200:
+                        error_text = response.read().decode("utf-8", errors="replace")
+                        raise OllamaError(f"Ollama returned HTTP {response.status_code}: {error_text}")
+
+                    for line in response.iter_lines():
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+
+                        message_chunk = data.get("message", {})
+                        tool_calls = message_chunk.get("tool_calls")
+                        if tool_calls:
+                            yield ("tool_calls", tool_calls)
+
+                        token = message_chunk.get("content", "")
+                        if token:
+                            yield ("token", token)
+
+                        if data.get("done", False):
+                            break
+        except httpx.ConnectError as e:
+            msg = f"Cannot connect to Ollama at {self.base_url}."
+            logger.error(msg)
+            raise OllamaError(msg) from e
+        except httpx.TimeoutException as e:
+            msg = f"Ollama request timed out after {self.timeout} seconds."
+            logger.error(msg)
+            raise OllamaError(msg) from e
+        except Exception as e:
+            if isinstance(e, OllamaError):
+                raise
+            msg = f"Unexpected error while streaming from Ollama: {e}"
             logger.error(msg)
             raise OllamaError(msg) from e
 

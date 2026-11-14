@@ -37,9 +37,10 @@ class ToolRegistry:
     Hardcodes safety checks in application code.
     """
 
-    def __init__(self, is_offline: bool | None = None) -> None:
+    def __init__(self, is_offline: bool | None = None, enable_web_search: bool | None = None) -> None:
         self._tools: dict[str, ToolDefinition] = {}
         self._is_offline = is_offline
+        self._enable_web_search = enable_web_search
 
     @property
     def is_offline(self) -> bool:
@@ -50,6 +51,16 @@ class ToolRegistry:
     @is_offline.setter
     def is_offline(self, value: bool | None) -> None:
         self._is_offline = value
+
+    @property
+    def enable_web_search(self) -> bool:
+        if self._enable_web_search is not None:
+            return self._enable_web_search
+        return settings.enable_web_search
+
+    @enable_web_search.setter
+    def enable_web_search(self, value: bool | None) -> None:
+        self._enable_web_search = value
 
     @property
     def registered_tools(self) -> list[str]:
@@ -85,14 +96,29 @@ class ToolRegistry:
         """Retrieves a tool definition by name."""
         return self._tools.get(name.strip().lower())
 
-    def get_tool_schemas_for_llm(self) -> list[dict[str, Any]]:
+    def get_tool_schemas_for_llm(self, tool_names: list[str] | set[str] | None = None) -> list[dict[str, Any]]:
         """
-        Returns JSON schema definitions for all registered tools, formatted for LLM function calling.
+        Returns JSON schema definitions for registered tools, formatted for LLM function calling.
+        Explicitly excludes get_user_fact (facts already injected in system prompt)
+        and enforces offline/web search restrictions.
         """
         schemas = []
+        filter_names = {n.strip().lower() for n in tool_names} if tool_names is not None else None
+
         for tool in self._tools.values():
+            # Exclude get_user_fact from LLM schemas
+            if tool.name == "get_user_fact":
+                continue
+
+            if filter_names is not None and tool.name not in filter_names:
+                continue
+
             # Exclude online tools if running in offline mode
             if tool.is_online and self.is_offline:
+                continue
+
+            # Exclude web search if web search is disabled
+            if tool.name == "web_search" and not self.enable_web_search:
                 continue
 
             schemas.append({
@@ -143,12 +169,17 @@ class ToolRegistry:
         for k, v in args.items():
             assert_safe_argument(k, v)
 
-        # 3. Privacy Policy Check (Offline vs Online)
+        # 3. Privacy Policy Check (Offline vs Online & Web Search Flag)
         if tool.is_online and self.is_offline:
             msg = (
                 f"Tool '{tool.name}' requires internet connectivity and is disabled "
                 "because JARVIS is operating in offline mode."
             )
+            logger.warning(msg)
+            return msg
+
+        if clean_name == "web_search" and not self.enable_web_search:
+            msg = "Web search is disabled in configuration (ENABLE_WEB_SEARCH=false)."
             logger.warning(msg)
             return msg
 

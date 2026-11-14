@@ -127,21 +127,22 @@ def test_process_text_input_tool_execution() -> bool:
     print("-> [Unit Test] Verifying tool execution interception in reasoning pipeline...")
     orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
 
-    # Mock Ollama chat to return a tool call for get_system_time
-    mocks["ollama"].chat.return_value = {
-        "role": "assistant",
-        "content": "",
-        "tool_calls": [
-            {
-                "function": {
-                    "name": "get_system_time",
-                    "arguments": {},
+    # Mock Ollama stream_chat to return a tool call for get_system_time
+    mocks["ollama"].stream_chat.return_value = [
+        (
+            "tool_calls",
+            [
+                {
+                    "function": {
+                        "name": "get_system_time",
+                        "arguments": {},
+                    }
                 }
-            }
-        ],
-    }
-    # Mock final Ollama response after tool output is injected
-    mocks["ollama"].generate_response.return_value = "The current time is 2:30 PM."
+            ],
+        )
+    ]
+    # Mock final Ollama streaming response after tool output is injected
+    mocks["ollama"].stream_sentences.return_value = ["The current time is 2:30 PM."]
 
     tool_runs: list[tuple[str, str]] = []
     orchestrator.on_tool_executed = lambda name, args, res: tool_runs.append((name, res))
@@ -222,8 +223,8 @@ def test_graceful_error_recovery() -> bool:
     print("-> [Unit Test] Verifying graceful error handling and recovery...")
     orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
 
-    # Force Ollama to raise OllamaError
-    mocks["ollama"].chat.side_effect = OllamaError("Connection refused by Ollama server")
+    # Force Ollama to raise OllamaError during sentence streaming
+    mocks["ollama"].stream_sentences.side_effect = OllamaError("Connection refused by Ollama server")
 
     response = orchestrator.process_text_input("trigger error")
 
@@ -239,9 +240,9 @@ def test_orchestrator_learns_and_recalls_user_name() -> bool:
     print("-> [Integration Test] Verifying end-to-end name learning and recall in orchestrator...")
     orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
 
-    # 1. First turn: User states name
-    mocks["ollama"].chat.return_value = {"role": "assistant", "content": "Pleased to meet you, Naitik."}
-    mocks["ollama"].generate_response.return_value = "Pleased to meet you, Naitik."
+    # 1. First turn: User states name ("My name is Naitik" matches intent 'remember')
+    mocks["ollama"].stream_chat.return_value = [("token", "Pleased to meet you, Naitik.")]
+    mocks["ollama"].stream_sentences.return_value = ["Pleased to meet you, Naitik."]
 
     res1 = orchestrator.process_text_input("My name is Naitik")
     assert "Pleased to meet you, Naitik." in res1
@@ -250,16 +251,15 @@ def test_orchestrator_learns_and_recalls_user_name() -> bool:
     known_facts = orchestrator.context.get_known_facts()
     assert known_facts.get("user_name") == "Naitik", f"Expected user_name='Naitik', got {known_facts}"
 
-    # 2. Second turn: User asks "What is my name?"
-    mocks["ollama"].chat.return_value = {"role": "assistant", "content": "Your name is Naitik."}
-    mocks["ollama"].generate_response.return_value = "Your name is Naitik."
+    # 2. Second turn: User asks "What is my name?" (general question, no tool attached)
+    mocks["ollama"].stream_sentences.return_value = ["Your name is Naitik."]
 
     res2 = orchestrator.process_text_input("What is my name?")
     assert res2 == "Your name is Naitik."
 
     # Verify that the LLM was called with the injected fact in the system prompt
-    last_call_messages = mocks["ollama"].generate_response.call_args[1].get("messages") or \
-                         mocks["ollama"].generate_response.call_args[0][0]
+    last_call_messages = mocks["ollama"].stream_sentences.call_args[1].get("messages") or \
+                         mocks["ollama"].stream_sentences.call_args[0][0]
     system_prompt = last_call_messages[0]["content"]
     assert "KNOWN CONTEXT ABOUT USER:" in system_prompt
     assert "user_name: Naitik" in system_prompt
@@ -353,6 +353,90 @@ def test_single_instance_guard() -> bool:
     return True
 
 
+def test_spoken_confirmation_handler() -> bool:
+    """Verifies that spoken confirmation properly gates actions and handles voice responses."""
+    print("-> [Unit Test] Verifying spoken confirmation handler...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
+
+    # 1. User says "yes" -> True
+    mocks["stt"].transcribe.return_value = "yes please"
+    mocks["vad"].process_frame.return_value = VADFrameResult(is_speech=True, is_endpoint=True, rms=300.0)
+    mocks["capture"].unmute.side_effect = lambda **kw: orchestrator._audio_queue.put(b"\x00" * 960)
+
+    res_yes = orchestrator.spoken_confirmation_handler("Action: launch notepad")
+    assert res_yes is True, "Spoken 'yes' must return True"
+    assert mocks["capture"].mute.called
+
+    # 2. User says "no" -> False
+    mocks["stt"].transcribe.return_value = "no do not do that"
+    res_no = orchestrator.spoken_confirmation_handler("Action: launch notepad")
+    assert res_no is False, "Spoken 'no' must return False"
+
+    # 3. Unclear speech -> False
+    mocks["stt"].transcribe.return_value = "maybe later sometime"
+    res_unclear = orchestrator.spoken_confirmation_handler("Action: launch notepad")
+    assert res_unclear is False, "Unclear speech must be treated as NO (False)"
+
+    # 4. Silence (no speech frames collected) -> False
+    mocks["capture"].unmute.side_effect = None
+    mocks["vad"].process_frame.return_value = VADFrameResult(is_speech=False, is_endpoint=False, rms=10.0)
+    # Fast exit timeout by setting stop_event or letting timeout hit
+    orchestrator._stop_event.set()
+    res_silence = orchestrator.spoken_confirmation_handler("Action: launch notepad")
+    orchestrator._stop_event.clear()
+    assert res_silence is False, "Silence/timeout must be treated as NO (False)"
+
+    print("   [PASS] Spoken confirmation handler accurately gates consequential actions.")
+    return True
+
+
+def test_single_streaming_direct_response_no_regeneration() -> bool:
+    """Verifies single streaming LLM call directly speaks tokens without making a second LLM call."""
+    print("-> [Unit Test] Verifying single streaming LLM call with no tool call...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
+
+    # User asks a query matching intent 'time'
+    # stream_chat directly yields text tokens
+    mocks["ollama"].stream_chat.return_value = [
+        ("token", "It "),
+        ("token", "is "),
+        ("token", "currently 3 PM."),
+    ]
+    mocks["tts"].synthesize.return_value = Path("dummy.wav")
+
+    response = orchestrator.process_text_input("what is the current time?")
+
+    assert "It is currently 3 PM." in response
+    # CRITICAL: Verify NO second call to stream_sentences was made!
+    assert mocks["ollama"].stream_sentences.call_count == 0, (
+        f"Expected 0 calls to stream_sentences (single-call optimization), got {mocks['ollama'].stream_sentences.call_count}"
+    )
+
+    print("   [PASS] Single streaming LLM call spoke directly with zero regeneration.")
+    return True
+
+
+def test_general_conversational_utterance_attaches_no_tools() -> bool:
+    """Verifies that non-intent conversational queries send empty tool schemas to prevent hallucinations."""
+    print("-> [Unit Test] Verifying general queries bypass tool calling completely...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
+
+    mocks["ollama"].stream_sentences.return_value = ["I am a helpful assistant capable of many things."]
+
+    response = orchestrator.process_text_input("what further things can you do")
+
+    assert "helpful assistant" in response
+    # Verify stream_chat (tool calling) was NEVER called for general conversation!
+    assert mocks["ollama"].stream_chat.call_count == 0, (
+        "stream_chat must not be called when utterance does not match an intent"
+    )
+    # Verify stream_sentences WAS called directly
+    assert mocks["ollama"].stream_sentences.call_count == 1
+
+    print("   [PASS] General conversational utterances send no tool schemas, avoiding hallucination.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -370,6 +454,9 @@ def run_all_tests() -> bool:
         test_idle_transition_clears_audio_queue_and_wake_buffers,
         test_pipelined_sentence_synthesis_and_playback,
         test_single_instance_guard,
+        test_spoken_confirmation_handler,
+        test_single_streaming_direct_response_no_regeneration,
+        test_general_conversational_utterance_attaches_no_tools,
     ]
 
     all_passed = True

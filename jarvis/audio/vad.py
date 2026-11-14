@@ -56,8 +56,8 @@ class VADFrameResult:
     is_speech: bool
     is_endpoint: bool
     rms: float
-    speech_duration_ms: float
-    silence_duration_ms: float
+    speech_duration_ms: float = 0.0
+    silence_duration_ms: float = 0.0
 
 
 class VoiceActivityDetector:

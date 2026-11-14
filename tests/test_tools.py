@@ -108,9 +108,129 @@ def test_confirmation_gate_executes_when_approved() -> bool:
         # Verify shell=False security requirement
         args, kwargs = mock_popen.call_args
         assert kwargs.get("shell") is False, "subprocess.Popen must execute with shell=False"
-        assert args[0] == ["notepad.exe"], f"Expected ['notepad.exe'], got {args[0]}"
+        assert args[0][0].lower().endswith("notepad.exe"), f"Expected path ending in 'notepad.exe', got {args[0]}"
 
     print("   [PASS] Confirmation gate: Action executed safely with shell=False on approval.")
+    return True
+
+
+def test_approved_applications_resolution_and_shell_false() -> bool:
+    """
+    Verifies that every approved application resolves to a valid real .exe file
+    and launches strictly with shell=False.
+    """
+    print("-> [Unit Test] Verifying all APPROVED_APPLICATIONS resolve to real .exe and launch with shell=False...")
+    import os
+    from jarvis.tools.system_control import APPROVED_APPLICATIONS, resolve_executable_path
+
+    for app_name, target in APPROVED_APPLICATIONS.items():
+        resolved = resolve_executable_path(target)
+        assert resolved is not None, f"Failed to resolve real path for approved app '{app_name}' (target '{target}')"
+        assert os.path.isfile(resolved), f"Resolved path '{resolved}' does not exist on disk for '{app_name}'"
+        assert resolved.lower().endswith(".exe"), f"Resolved path '{resolved}' is not an .exe for '{app_name}'"
+
+        with patch("subprocess.Popen") as mock_popen:
+            res = default_registry.execute(
+                "launch_approved_app",
+                {"app_name": app_name},
+                confirmation_handler=lambda _: True,
+            )
+            assert f"Successfully launched {app_name}" in res, f"Launch failed for {app_name}: {res}"
+            assert mock_popen.called, f"Popen was not called for {app_name}"
+            args, kwargs = mock_popen.call_args
+            assert kwargs.get("shell") is False, f"shell must be False for {app_name}, got {kwargs.get('shell')}"
+            assert args[0] == [resolved], f"Expected [{resolved}], got {args[0]}"
+
+    print("   [PASS] All approved applications successfully resolved to .exe and launch with shell=False.")
+    return True
+
+
+def test_set_system_volume_core_audio() -> bool:
+    """Verifies that set_system_volume operates through Core Audio API and clamps properly."""
+    print("-> [Unit Test] Verifying set_system_volume Core Audio control...")
+    from jarvis.tools.system_control import set_system_volume
+
+    res = set_system_volume(75)
+    assert "System volume adjusted to 75%." in res, f"Expected 75% message, got: {res}"
+
+    # Verify boundary clamping
+    res_low = set_system_volume(-10)
+    assert "System volume adjusted to 0%." in res_low
+    res_high = set_system_volume(120)
+    assert "System volume adjusted to 100%." in res_high
+
+    # Verify non-integer handling
+    res_invalid = set_system_volume("invalid")  # type: ignore
+    assert "Invalid volume percentage" in res_invalid
+
+    print("   [PASS] set_system_volume correctly adjusts volume with range validation.")
+    return True
+
+
+def test_web_search_requires_hybrid_and_flag() -> bool:
+    """Verifies that web search requires both hybrid mode and enable_web_search=True."""
+    print("-> [Unit Test] Verifying web search hybrid and ENABLE_WEB_SEARCH flags...")
+    # 1. Offline mode: blocked regardless of flag
+    default_registry.is_offline = True
+    default_registry.enable_web_search = True
+    res_off = default_registry.execute("web_search", {"query": "test query"})
+    assert "disabled because JARVIS is operating in offline mode" in res_off
+    schemas = default_registry.get_tool_schemas_for_llm()
+    assert not any(s["function"]["name"] == "web_search" for s in schemas)
+
+    # 2. Hybrid mode with enable_web_search=False: blocked
+    default_registry.is_offline = False
+    default_registry.enable_web_search = False
+    res_flag_off = default_registry.execute("web_search", {"query": "test query"})
+    assert "ENABLE_WEB_SEARCH=false" in res_flag_off
+    schemas_flag_off = default_registry.get_tool_schemas_for_llm()
+    assert not any(s["function"]["name"] == "web_search" for s in schemas_flag_off)
+
+    # 3. Hybrid mode with enable_web_search=True: allowed in schemas
+    default_registry.is_offline = False
+    default_registry.enable_web_search = True
+    schemas_flag_on = default_registry.get_tool_schemas_for_llm()
+    assert any(s["function"]["name"] == "web_search" for s in schemas_flag_on)
+
+    # Restore default registry state
+    default_registry.is_offline = None
+    default_registry.enable_web_search = None
+
+    print("   [PASS] Web search strictly requires hybrid mode AND enable_web_search flag.")
+    return True
+
+
+def test_get_user_fact_excluded_from_llm_schemas() -> bool:
+    """Verifies that get_user_fact is never exposed to LLM schemas."""
+    print("-> [Unit Test] Verifying get_user_fact excluded from LLM schemas...")
+    schemas = default_registry.get_tool_schemas_for_llm()
+    schema_names = [s["function"]["name"] for s in schemas]
+    assert "get_user_fact" not in schema_names, "get_user_fact must not be present in LLM schemas"
+    assert "save_user_fact" in default_registry.registered_tools
+
+    print("   [PASS] get_user_fact is successfully excluded from LLM tool schemas.")
+    return True
+
+
+def test_intent_matcher_selective_exposure() -> bool:
+    """Verifies that get_matching_tool_names only returns tools when corresponding intents match."""
+    print("-> [Unit Test] Verifying intent matching for tool schema filtering...")
+    from jarvis.tools.intent import get_matching_tool_names
+
+    assert get_matching_tool_names("what time is it right now?") == ["get_system_time"]
+    assert get_matching_tool_names("check battery and cpu usage") == ["get_system_metrics"]
+    assert get_matching_tool_names("open notepad") == ["launch_approved_app"]
+    assert get_matching_tool_names("set volume to 60 percent") == ["set_system_volume"]
+    assert get_matching_tool_names("search online for python docs") == ["web_search"]
+    assert get_matching_tool_names("remember that my project is JARVIS") == ["save_user_fact"]
+
+    # Non-intent conversational utterances must return empty list (no tool schemas)
+    assert get_matching_tool_names("what further things can you do") == []
+    assert get_matching_tool_names("tell me a funny story") == []
+    assert get_matching_tool_names("how are you doing today?") == []
+    assert get_matching_tool_names("who was the first person on the moon?") == []
+
+    print("   [PASS] Intent matcher accurately filters tool schemas and blocks hallucinated tools.")
     return True
 
 
@@ -172,6 +292,11 @@ def run_all_tests() -> bool:
         test_unapproved_app_launch_rejection,
         test_confirmation_gate_aborted_when_declined,
         test_confirmation_gate_executes_when_approved,
+        test_approved_applications_resolution_and_shell_false,
+        test_set_system_volume_core_audio,
+        test_web_search_requires_hybrid_and_flag,
+        test_get_user_fact_excluded_from_llm_schemas,
+        test_intent_matcher_selective_exposure,
         test_offline_mode_blocks_web_search,
         test_read_only_tools_execution,
         test_web_search_preserves_warning_filters,
