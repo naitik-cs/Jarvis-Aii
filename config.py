@@ -111,6 +111,9 @@ class Settings:
     audio_channels: int = field(default_factory=lambda: _get_env_int("AUDIO_CHANNELS", 1))
     audio_chunk_ms: int = field(default_factory=lambda: _get_env_int("AUDIO_CHUNK_MS", 30))
     vad_silence_timeout_ms: int = field(default_factory=lambda: _get_env_int("VAD_SILENCE_TIMEOUT_MS", 800))
+    vad_speech_threshold_rms: float = field(
+        default_factory=lambda: _get_env_float("VAD_SPEECH_THRESHOLD_RMS", 120.0)
+    )
 
     # Tools & Safety
     enable_web_search: bool = field(default_factory=lambda: _get_env_bool("ENABLE_WEB_SEARCH", False))

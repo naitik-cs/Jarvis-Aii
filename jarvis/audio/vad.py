@@ -68,11 +68,15 @@ class VoiceActivityDetector:
 
     def __init__(
         self,
-        speech_threshold_rms: float = 600.0,
+        speech_threshold_rms: float | None = None,
         silence_timeout_ms: int | None = None,
         min_speech_ms: int = 250,
     ) -> None:
-        self.speech_threshold_rms = speech_threshold_rms
+        self.speech_threshold_rms = (
+            speech_threshold_rms
+            if speech_threshold_rms is not None
+            else settings.vad_speech_threshold_rms
+        )
         self.silence_timeout_ms = silence_timeout_ms or settings.vad_silence_timeout_ms
         self.min_speech_ms = min_speech_ms
 

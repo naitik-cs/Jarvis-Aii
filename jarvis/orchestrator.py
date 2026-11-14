@@ -72,7 +72,10 @@ class AssistantOrchestrator:
         self.registry = registry or default_registry
         self.confirmation_handler = confirmation_handler
 
-        self.vad = vad or VoiceActivityDetector(silence_timeout_ms=settings.vad_silence_timeout_ms)
+        self.vad = vad or VoiceActivityDetector(
+            speech_threshold_rms=settings.vad_speech_threshold_rms,
+            silence_timeout_ms=settings.vad_silence_timeout_ms,
+        )
         self.stt = stt or FasterWhisperEngine()
         self.wake_detector = wake_detector or OpenWakeWordDetector()
         self.capture = capture or AudioCapture()
@@ -197,22 +200,41 @@ class AssistantOrchestrator:
 
                 if wake_detected:
                     logger.info("Wake word detected! Activating JARVIS...")
-                    self.set_state(AssistantState.LISTENING)
                     if self.play_chime_on_wake:
-                        play_activation_chime(player=self.player, blocking=False)
+                        self.capture.mute()
+                        try:
+                            play_activation_chime(player=self.player, blocking=True)
+                        finally:
+                            self.capture.unmute(cooldown_ms=100)
 
+                    self.set_state(AssistantState.LISTENING)
                     self.vad.reset()
                     speech_frames.clear()
                     listening_start_time = time.time()
+                    max_rms_observed = 0.0
+                    speech_onset_logged = False
 
             # --- State: LISTENING (Collecting speech until VAD endpointing) ---
             elif current_state == AssistantState.LISTENING:
                 speech_frames.append(frame)
                 vad_result = self.vad.process_frame(frame)
+                if vad_result.rms > max_rms_observed:
+                    max_rms_observed = vad_result.rms
+
+                # Diagnostic: log speech onset once when speech becomes active
+                if self.vad.is_speech_active and not speech_onset_logged:
+                    speech_onset_logged = True
+                    logger.info(
+                        f"VAD speech onset detected (Frame RMS: {vad_result.rms:.1f} >= "
+                        f"threshold {self.vad.speech_threshold_rms:.1f})."
+                    )
 
                 # Check if silence endpointing occurred
                 if vad_result.is_endpoint:
-                    logger.info(f"Speech endpoint detected ({len(speech_frames)} frames collected).")
+                    logger.info(
+                        f"VAD speech endpoint reached: {len(speech_frames)} frames collected "
+                        f"(peak RMS: {max_rms_observed:.1f})."
+                    )
                     audio_data = b"".join(speech_frames)
                     speech_frames.clear()
                     self._process_recorded_audio(audio_data)
@@ -220,12 +242,19 @@ class AssistantOrchestrator:
                 # Timeout fallback: user triggered wake word but did not speak
                 elif (time.time() - listening_start_time) > max_listen_seconds:
                     if not self.vad.is_speech_active:
-                        logger.info("Listening timed out with no speech detected. Returning to IDLE.")
+                        logger.info(
+                            f"Listening timed out with no speech detected after {max_listen_seconds:.1f}s "
+                            f"(Peak RMS observed: {max_rms_observed:.1f}, "
+                            f"Threshold: {self.vad.speech_threshold_rms:.1f}). Returning to IDLE."
+                        )
                         speech_frames.clear()
                         self.set_state(AssistantState.IDLE)
                     else:
                         # Max speech duration reached; transcribe what we have
-                        logger.info("Maximum speech duration reached. Processing speech.")
+                        logger.info(
+                            f"Maximum speech duration reached ({len(speech_frames)} frames collected, "
+                            f"peak RMS: {max_rms_observed:.1f}). Processing speech."
+                        )
                         audio_data = b"".join(speech_frames)
                         speech_frames.clear()
                         self._process_recorded_audio(audio_data)
