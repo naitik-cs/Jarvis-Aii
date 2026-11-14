@@ -437,6 +437,83 @@ def test_general_conversational_utterance_attaches_no_tools() -> bool:
     return True
 
 
+def test_one_breath_command_strips_leading_wake_phrase() -> bool:
+    """Verifies that one-breath commands cleanly strip leading 'hey jarvis' / 'jarvis'."""
+    print("-> [Unit Test] Verifying one-breath command wake-phrase stripping...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
+
+    mocks["ollama"].stream_sentences.return_value = ["The time is 10 AM."]
+
+    # 1. "Hey Jarvis, what time is it" -> clean transcript "what time is it"
+    mocks["stt"].transcribe.return_value = "Hey Jarvis, what time is it?"
+    with patch.object(orchestrator, "process_text_input") as mock_proc:
+        orchestrator._process_recorded_audio(b"\x00" * 3200)
+        assert mock_proc.called
+        called_prompt = mock_proc.call_args[0][0]
+        assert called_prompt == "what time is it?", f"Expected 'what time is it?', got '{called_prompt}'"
+
+    # 2. "Jarvis what is the weather" -> clean transcript "what is the weather"
+    mocks["stt"].transcribe.return_value = "Jarvis what is the weather"
+    with patch.object(orchestrator, "process_text_input") as mock_proc:
+        orchestrator._process_recorded_audio(b"\x00" * 3200)
+        assert mock_proc.called
+        called_prompt = mock_proc.call_args[0][0]
+        assert called_prompt == "what is the weather", f"Expected 'what is the weather', got '{called_prompt}'"
+
+    # 3. Sole wake phrase "Hey Jarvis." -> awaits command in LISTENING state
+    mocks["stt"].transcribe.return_value = "Hey Jarvis."
+    with patch.object(orchestrator, "process_text_input") as mock_proc:
+        orchestrator._process_recorded_audio(b"\x00" * 3200)
+        assert not mock_proc.called, "Should not process empty prompt after stripping wake word"
+        assert orchestrator.state == AssistantState.LISTENING
+
+    print("   [PASS] One-breath command wake-phrase stripping verified.")
+    return True
+
+
+def test_preload_models() -> bool:
+    """Verifies preload_models calls load_model on wake detector and STT."""
+    print("-> [Unit Test] Verifying preload_models calls on wake detector and STT...")
+    orchestrator, mocks = _create_mocked_orchestrator()
+
+    mocks["wake"].load_model = MagicMock()
+    mocks["stt"].load_model = MagicMock()
+
+    orchestrator.preload_models()
+
+    assert mocks["wake"].load_model.called, "wake_detector.load_model must be called"
+    assert mocks["stt"].load_model.called, "stt.load_model must be called"
+
+    print("   [PASS] Preloading of wake and STT models verified.")
+    return True
+
+
+def test_turn_latency_logging() -> bool:
+    """Verifies that turn latency metrics are calculated and logged."""
+    print("-> [Unit Test] Verifying turn latency logging...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
+
+    mocks["ollama"].stream_chat.return_value = [("token", "Response.")]
+    mocks["tts"].synthesize.return_value = Path("dummy.wav")
+
+    timing_tracker = {
+        "transcript_ready_time": time.perf_counter() - 0.2,
+        "ms_stt": 150,
+    }
+
+    with patch("jarvis.orchestrator.logger.info") as mock_log:
+        orchestrator.process_text_input("what is the time", timing_tracker=timing_tracker)
+        turn_logs = [call_args[0][0] for call_args in mock_log.call_args_list if "[Turn Latency]" in str(call_args)]
+        assert len(turn_logs) >= 1, "Expected [Turn Latency] log entry"
+        log_line = turn_logs[0]
+        assert "End of speech to transcript: 150ms" in log_line
+        assert "Transcript to first sentence:" in log_line
+        assert "First sentence to first audio:" in log_line
+
+    print("   [PASS] Turn latency logging verified.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -457,6 +534,9 @@ def run_all_tests() -> bool:
         test_spoken_confirmation_handler,
         test_single_streaming_direct_response_no_regeneration,
         test_general_conversational_utterance_attaches_no_tools,
+        test_one_breath_command_strips_leading_wake_phrase,
+        test_preload_models,
+        test_turn_latency_logging,
     ]
 
     all_passed = True

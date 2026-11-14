@@ -98,7 +98,7 @@ class Settings:
 
     # Speech-to-Text (STT)
     stt_engine: str = field(default_factory=lambda: _get_env_str("STT_ENGINE", "faster-whisper").lower())
-    stt_model_size: str = field(default_factory=lambda: _get_env_str("STT_MODEL_SIZE", "tiny.en"))
+    stt_model_size: str = field(default_factory=lambda: _get_env_str("STT_MODEL_SIZE", "base.en"))
     stt_device: str = field(default_factory=lambda: _get_env_str("STT_DEVICE", "cpu"))
     stt_compute_type: str = field(default_factory=lambda: _get_env_str("STT_COMPUTE_TYPE", "int8"))
 

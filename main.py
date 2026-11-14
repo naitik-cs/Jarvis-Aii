@@ -228,6 +228,10 @@ def main() -> None:
             enable_voice_output=enable_voice,
         )
 
+        if not args.text_only:
+            print("[•] Preloading wake word model and Whisper STT model into memory...")
+            orchestrator.preload_models()
+
         if args.text_only:
             run_text_cli_loop(orchestrator)
         else:

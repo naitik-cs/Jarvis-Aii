@@ -234,12 +234,9 @@ class AssistantOrchestrator:
 
                 if wake_detected:
                     logger.info("Wake word detected! Activating JARVIS...")
+                    # One-breath commands: do NOT block or mute microphone for the chime
                     if self.play_chime_on_wake:
-                        self.capture.mute()
-                        try:
-                            play_activation_chime(player=self.player, blocking=True)
-                        finally:
-                            self.capture.unmute(cooldown_ms=100)
+                        play_activation_chime(player=self.player, blocking=False)
 
                     self.set_state(AssistantState.LISTENING)
                     self.vad.reset()
@@ -265,13 +262,14 @@ class AssistantOrchestrator:
 
                 # Check if silence endpointing occurred
                 if vad_result.is_endpoint:
+                    speech_endpoint_time = time.perf_counter()
                     logger.info(
                         f"VAD speech endpoint reached: {len(speech_frames)} frames collected "
                         f"(peak RMS: {max_rms_observed:.1f})."
                     )
                     audio_data = b"".join(speech_frames)
                     speech_frames.clear()
-                    self._process_recorded_audio(audio_data)
+                    self._process_recorded_audio(audio_data, speech_endpoint_time=speech_endpoint_time)
 
                 # Timeout fallback: user triggered wake word but did not speak
                 elif (time.time() - listening_start_time) > max_listen_seconds:
@@ -297,12 +295,28 @@ class AssistantOrchestrator:
             else:
                 speech_frames.clear()
 
-    def _process_recorded_audio(self, audio_data: bytes) -> None:
+    def preload_models(self) -> None:
+        """Preloads wake word and Faster-Whisper models into memory at startup."""
+        logger.info("Preloading wake word and STT models...")
+        if hasattr(self.wake_detector, "load_model"):
+            try:
+                self.wake_detector.load_model()
+            except Exception as e:
+                logger.warning(f"Could not preload wake word model: {e}")
+        if hasattr(self.stt, "load_model"):
+            try:
+                self.stt.load_model()
+            except Exception as e:
+                logger.warning(f"Could not preload STT model: {e}")
+
+    def _process_recorded_audio(self, audio_data: bytes, speech_endpoint_time: float | None = None) -> None:
         """Transcribes recorded audio and routes through the reasoning and speech pipeline."""
         self.set_state(AssistantState.TRANSCRIBING)
+        t_transcribe_end = None
 
         try:
             transcript = self.stt.transcribe(audio_data).strip()
+            t_transcribe_end = time.perf_counter()
         except Exception as e:
             logger.error(f"Speech transcription failed: {e}")
             transcript = ""
@@ -312,6 +326,14 @@ class AssistantOrchestrator:
             self.set_state(AssistantState.IDLE)
             return
 
+        # Strip leading "hey jarvis" / "jarvis" to support one-breath commands
+        clean_transcript = re.sub(r"^(hey\s+)?jarvis[,.!? ]*\s*", "", transcript, flags=re.IGNORECASE).strip()
+        if not clean_transcript:
+            logger.info(f"Utterance was solely wake phrase ('{transcript}'). Awaiting user command.")
+            self.set_state(AssistantState.LISTENING)
+            return
+
+        transcript = clean_transcript
         logger.info(f"User Spoken Utterance: \"{transcript}\"")
         if self.on_speech_recognized:
             try:
@@ -319,8 +341,15 @@ class AssistantOrchestrator:
             except Exception as e:
                 logger.debug(f"Error in on_speech_recognized callback: {e}")
 
+        # Compute STT latency in ms if speech endpoint time was tracked
+        ms_stt = int((t_transcribe_end - speech_endpoint_time) * 1000) if (speech_endpoint_time and t_transcribe_end) else 0
+        timing_tracker = {
+            "transcript_ready_time": t_transcribe_end or time.perf_counter(),
+            "ms_stt": ms_stt,
+        }
+
         # Process the transcribed text through reasoning & speech pipeline
-        self.process_text_input(transcript)
+        self.process_text_input(transcript, timing_tracker=timing_tracker)
 
     def spoken_confirmation_handler(self, action_description: str) -> bool:
         """
@@ -414,7 +443,7 @@ class AssistantOrchestrator:
         logger.info(f"Spoken confirmation result: {confirmed}")
         return confirmed
 
-    def process_text_input(self, user_prompt: str) -> str:
+    def process_text_input(self, user_prompt: str, timing_tracker: dict[str, Any] | None = None) -> str:
         """
         Processes a user prompt (from voice transcription or direct text input).
         Handles memory context, intent-filtered safe tool calls, single streaming LLM execution,
@@ -422,6 +451,7 @@ class AssistantOrchestrator:
 
         Args:
             user_prompt: The text input from the user.
+            timing_tracker: Optional dictionary tracking end-of-speech and transcript timestamps.
 
         Returns:
             The complete spoken/generated response text from JARVIS.
@@ -433,6 +463,8 @@ class AssistantOrchestrator:
 
         self.set_state(AssistantState.THINKING)
         full_response_parts: list[str] = []
+        t_first_sentence: float | None = None
+        t_first_audio: float | None = None
 
         try:
             # 1. Build conversational context with long-term memory & history
@@ -535,6 +567,10 @@ class AssistantOrchestrator:
                             if not clean_sentence:
                                 continue
 
+                            nonlocal t_first_sentence
+                            if t_first_sentence is None:
+                                t_first_sentence = time.perf_counter()
+
                             full_response_parts.append(clean_sentence)
                             if self.on_response_sentence:
                                 try:
@@ -571,6 +607,8 @@ class AssistantOrchestrator:
                         break
 
                     try:
+                        if t_first_audio is None:
+                            t_first_audio = time.perf_counter()
                         self.player.play(audio_path, blocking=True, auto_cleanup=True)
                     except Exception as e:
                         logger.warning(f"Failed to play synthesized audio '{audio_path}': {e}")
@@ -586,16 +624,28 @@ class AssistantOrchestrator:
                 for sentence in sentence_stream:
                     clean_sentence = sentence.strip()
                     if clean_sentence:
+                        if t_first_sentence is None:
+                            t_first_sentence = time.perf_counter()
                         full_response_parts.append(clean_sentence)
                         if self.on_response_sentence:
                             try:
                                 self.on_response_sentence(clean_sentence)
                             except Exception as e:
                                 logger.debug(f"Error in on_response_sentence callback: {e}")
-                    try:
-                        self.on_response_sentence(full_text)
-                    except Exception as e:
-                        logger.debug(f"Error in on_response_sentence callback: {e}")
+
+            # Timing log: one INFO line per turn with milliseconds for:
+            # - end of speech to transcript
+            # - transcript to first sentence from Llama
+            # - first sentence to first audio
+            if timing_tracker and timing_tracker.get("transcript_ready_time") and t_first_sentence:
+                ms_stt = timing_tracker.get("ms_stt", 0)
+                ms_llm = int((t_first_sentence - timing_tracker["transcript_ready_time"]) * 1000)
+                ms_tts = int((t_first_audio - t_first_sentence) * 1000) if t_first_audio else 0
+                logger.info(
+                    f"[Turn Latency] End of speech to transcript: {ms_stt}ms | "
+                    f"Transcript to first sentence: {ms_llm}ms | "
+                    f"First sentence to first audio: {ms_tts}ms"
+                )
 
             # 5. Record conversational turns in SQLite memory
             full_response = " ".join(full_response_parts).strip()

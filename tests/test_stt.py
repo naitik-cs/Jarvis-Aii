@@ -93,8 +93,8 @@ def test_vad_energy_calculation() -> bool:
     # Theoretical RMS of sine with peak A is A / sqrt(2) ≈ 4000 / 1.414 ≈ 2828
     assert 2500 < rms_sine < 3100, f"Expected RMS around 2828, got {rms_sine}"
 
-    # 3. VAD frame discrimination
-    vad = VoiceActivityDetector(speech_threshold_rms=500.0)
+    # 3. VAD frame discrimination (RMS fallback mode)
+    vad = VoiceActivityDetector(speech_threshold_rms=500.0, use_silero=False)
     res_silence = vad.process_frame(silent_pcm)
     res_speech = vad.process_frame(sine_pcm)
 
@@ -112,6 +112,7 @@ def test_vad_silence_endpointing() -> bool:
         speech_threshold_rms=500.0,
         silence_timeout_ms=300,
         min_speech_ms=90,  # 3 frames of 30ms
+        use_silero=False,
     )
 
     t = np.linspace(0, 0.03, 480, endpoint=False)
@@ -224,6 +225,100 @@ def test_audio_capture_uses_raw_input_stream() -> bool:
     return True
 
 
+def test_silero_vad_neural_classification() -> bool:
+    """Verifies that Silero VAD ONNX runs and properly outputs low speech probability on silence."""
+    print("-> [Unit Test] Verifying Silero VAD neural network classification...")
+    vad = VoiceActivityDetector(use_silero=True)
+    assert vad.using_silero is True, "Silero VAD should be active when ONNX model is available"
+
+    silent_pcm = b"\x00" * 960
+    res = vad.process_frame(silent_pcm)
+    assert not res.is_speech, f"Silence must not be detected as speech (prob={res.speech_probability:.3f})"
+    assert res.speech_probability < 0.2, f"Expected low speech prob on silence, got {res.speech_probability}"
+
+    # Verify reset clears hidden state
+    vad.reset()
+    assert np.all(vad._h == 0.0)
+    assert np.all(vad._c == 0.0)
+
+    print(f"   [PASS] Silero VAD verified (Silence speech probability: {res.speech_probability:.4f}).")
+    return True
+
+
+def test_speech_duration_not_accumulating_across_silence() -> bool:
+    """Verifies that speech duration resets upon silence before speech becomes active."""
+    print("-> [Unit Test] Verifying speech duration reset across non-active silence...")
+    vad = VoiceActivityDetector(speech_threshold_rms=100.0, min_speech_ms=250, use_silero=False)
+
+    # 1 frame of transient noise (30ms < 250ms min_speech_ms)
+    t = np.linspace(0, 0.03, 480, endpoint=False)
+    noise_pcm = (2000 * np.sin(2 * np.pi * 440 * t)).astype(np.int16).tobytes()
+    silent_pcm = b"\x00" * 960
+
+    res1 = vad.process_frame(noise_pcm, frame_duration_ms=30.0)
+    assert res1.is_speech is True
+    assert vad.is_speech_active is False
+    assert vad._speech_duration_ms == 30.0
+
+    # Next frame is silence: must reset _speech_duration_ms to 0.0!
+    res2 = vad.process_frame(silent_pcm, frame_duration_ms=30.0)
+    assert res2.is_speech is False
+    assert vad.is_speech_active is False
+    assert vad._speech_duration_ms == 0.0, (
+        f"Bug detected: _speech_duration_ms should reset to 0.0 on silence before active, got {vad._speech_duration_ms}"
+    )
+
+    print("   [PASS] Speech duration accumulation bug fix verified: Resets on non-active silence.")
+    return True
+
+
+def test_whisper_hallucination_rejection() -> bool:
+    """Verifies that FasterWhisperEngine rejects repeated phrase hallucinations."""
+    print("-> [Unit Test] Verifying Whisper hallucination rejection...")
+    # Hallucinations must be flagged
+    assert FasterWhisperEngine._is_hallucinatory_repetition("Hi, hello, hello, hello...") is True
+    assert FasterWhisperEngine._is_hallucinatory_repetition("hello hello hello") is True
+    assert FasterWhisperEngine._is_hallucinatory_repetition("Thank you. Thank you. Thank you.") is True
+
+    # Real human speech must NOT be flagged
+    assert FasterWhisperEngine._is_hallucinatory_repetition("Hey Jarvis, what time is it?") is False
+    assert FasterWhisperEngine._is_hallucinatory_repetition("Yes please open notepad") is False
+    assert FasterWhisperEngine._is_hallucinatory_repetition("No do not proceed") is False
+    assert FasterWhisperEngine._is_hallucinatory_repetition("What is the battery level?") is False
+
+    print("   [PASS] Hallucination rejection accurately catches repeated phrases from noise.")
+    return True
+
+
+def test_whisper_vad_filter_and_condition_on_previous_text() -> bool:
+    """Verifies that FasterWhisperEngine invokes transcribe with vad_filter=True and condition_on_previous_text=False."""
+    print("-> [Unit Test] Verifying Whisper vad_filter=True and condition_on_previous_text=False...")
+    engine = FasterWhisperEngine(model_size="tiny.en")
+    mock_segment = MagicMock()
+    mock_segment.text = "Hello world."
+    mock_segment.no_speech_prob = 0.05
+
+    mock_whisper = MagicMock()
+    mock_whisper.transcribe.return_value = ([mock_segment], MagicMock())
+
+    dummy_pcm = b"\x00" * 32000
+
+    with patch.object(engine, "is_model_downloaded", return_value=True), \
+         patch("faster_whisper.WhisperModel", return_value=mock_whisper):
+
+        res = engine.transcribe(dummy_pcm)
+        assert res == "Hello world."
+        assert mock_whisper.transcribe.called
+        kwargs = mock_whisper.transcribe.call_args[1]
+        assert kwargs.get("vad_filter") is True, f"vad_filter must be True, got {kwargs.get('vad_filter')}"
+        assert kwargs.get("condition_on_previous_text") is False, (
+            f"condition_on_previous_text must be False, got {kwargs.get('condition_on_previous_text')}"
+        )
+
+    print("   [PASS] Whisper transcribe called with vad_filter=True and condition_on_previous_text=False.")
+    return True
+
+
 def run_live_microphone_demo() -> None:
     """Interactive live test: records from microphone and monitors RMS and VAD in real-time."""
     print("\n" + "=" * 60)
@@ -267,8 +362,12 @@ def run_all_tests() -> bool:
         test_acoustic_echo_barrier_mute_and_cooldown,
         test_vad_energy_calculation,
         test_vad_silence_endpointing,
+        test_silero_vad_neural_classification,
+        test_speech_duration_not_accumulating_across_silence,
         test_stt_model_download_guard,
         test_stt_transcription_with_mocked_model,
+        test_whisper_hallucination_rejection,
+        test_whisper_vad_filter_and_condition_on_previous_text,
         test_microphone_device_error_handling,
         test_audio_capture_uses_raw_input_stream,
     ]

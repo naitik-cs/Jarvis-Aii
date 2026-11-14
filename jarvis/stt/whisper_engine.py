@@ -4,7 +4,9 @@ Local Speech-to-Text engine using faster-whisper (CTranslate2).
 Guards against automatic model downloads without explicit user approval.
 """
 
+from collections import Counter
 from pathlib import Path
+import re
 import threading
 from typing import Any
 
@@ -122,9 +124,39 @@ class FasterWhisperEngine(BaseSTT):
                 local_files_only=local_only,
             )
 
+    def load_model(self) -> None:
+        """Preloads the Faster-Whisper model into memory."""
+        self._ensure_model_loaded()
+
+    @staticmethod
+    def _is_hallucinatory_repetition(text: str) -> bool:
+        """
+        Detects if a transcript is an artifact or hallucination of one phrase
+        repeated many times (e.g. 'Hi, hello, hello...', 'thank you thank you').
+        """
+        clean = re.sub(r"[^\w\s]", "", text.lower()).strip()
+        words = clean.split()
+        if not words:
+            return True
+        if len(words) >= 3:
+            counts = Counter(words)
+            _, count = counts.most_common(1)[0]
+            if count / len(words) >= 0.6 and count >= 3:
+                return True
+            for n in [2, 3]:
+                if len(words) >= n * 3:
+                    ngrams = [" ".join(words[i:i + n]) for i in range(0, len(words) - n + 1, n)]
+                    if ngrams:
+                        _, ng_count = Counter(ngrams).most_common(1)[0]
+                        if ng_count >= 3 and (ng_count * n) / len(words) >= 0.7:
+                            return True
+        return False
+
     def transcribe(self, audio_data: bytes, sample_rate: int = 16000) -> str:
         """
         Transcribes 16-bit mono PCM bytes into text locally using Faster-Whisper.
+        Enforces vad_filter=True, condition_on_previous_text=False, no_speech_prob
+        filtering, and hallucination rejection.
         """
         if not audio_data:
             return ""
@@ -141,16 +173,29 @@ class FasterWhisperEngine(BaseSTT):
                     language="en",
                     beam_size=1,
                     temperature=0.0,
-                    vad_filter=False,  # Audio has already been endpointed by our local VAD
+                    vad_filter=True,
+                    condition_on_previous_text=False,
                 )
 
                 transcript_parts: list[str] = []
                 for segment in segments:
+                    # Drop segments with high probability of no speech
+                    no_speech_prob = getattr(segment, "no_speech_prob", 0.0)
+                    if isinstance(no_speech_prob, (int, float)) and no_speech_prob > 0.6:
+                        logger.debug(f"Dropped segment with high no_speech_prob ({no_speech_prob:.2f}): '{segment.text}'")
+                        continue
+
                     text = segment.text.strip()
                     if text:
                         transcript_parts.append(text)
 
                 result = " ".join(transcript_parts).strip()
+
+                # Reject hallucinated phrase repetitions from noise
+                if result and self._is_hallucinatory_repetition(result):
+                    logger.warning(f"Rejected hallucinated repeated transcript from noise: '{result}'")
+                    return ""
+
                 logger.debug(f"Transcribed audio ({len(audio_data)} bytes) -> \"{result}\"")
                 return result
 

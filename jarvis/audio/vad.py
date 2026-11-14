@@ -58,12 +58,14 @@ class VADFrameResult:
     rms: float
     speech_duration_ms: float = 0.0
     silence_duration_ms: float = 0.0
+    speech_probability: float = 0.0
 
 
 class VoiceActivityDetector:
     """
-    Energy/RMS-based voice activity detector with configurable silence endpointing.
-    Tracks ongoing speech bursts and signals when the speaker has paused.
+    Voice activity detector powered primarily by Silero VAD ONNX with
+    automatic RMS energy fallback. Provides configurable silence endpointing
+    and robust speech onset detection.
     """
 
     def __init__(
@@ -71,6 +73,8 @@ class VoiceActivityDetector:
         speech_threshold_rms: float | None = None,
         silence_timeout_ms: int | None = None,
         min_speech_ms: int = 250,
+        silero_threshold: float = 0.5,
+        use_silero: bool = True,
     ) -> None:
         self.speech_threshold_rms = (
             speech_threshold_rms
@@ -79,25 +83,67 @@ class VoiceActivityDetector:
         )
         self.silence_timeout_ms = silence_timeout_ms or settings.vad_silence_timeout_ms
         self.min_speech_ms = min_speech_ms
+        self.silero_threshold = silero_threshold
+        self.use_silero = use_silero
 
         self._is_speech_active = False
         self._speech_duration_ms = 0.0
         self._silence_duration_ms = 0.0
+
+        # Silero VAD ONNX model session and recurrent state
+        self._silero_session = None
+        self._h = np.zeros((2, 1, 64), dtype=np.float32)
+        self._c = np.zeros((2, 1, 64), dtype=np.float32)
+        self._sample_rate_tensor = np.array(16000, dtype=np.int64)
+
+        if self.use_silero:
+            self._init_silero()
+
+    def _init_silero(self) -> None:
+        """Initializes Silero VAD ONNX session if available."""
+        model_path = settings.models_dir / "wakeword" / "silero_vad.onnx"
+        if not model_path.is_file():
+            logger.debug(f"Silero VAD model not found at {model_path}. Using RMS detector fallback.")
+            return
+
+        try:
+            import onnxruntime as ort
+            opts = ort.SessionOptions()
+            opts.inter_op_num_threads = 1
+            opts.intra_op_num_threads = 1
+            opts.log_severity_level = 3  # Warning level only
+            self._silero_session = ort.InferenceSession(
+                str(model_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            logger.info("Silero VAD ONNX model initialized successfully.")
+        except Exception as e:
+            logger.warning(f"Failed to initialize Silero VAD ({e}). Falling back to RMS.")
+            self._silero_session = None
 
     @property
     def is_speech_active(self) -> bool:
         """Returns True if speech is currently detected and active."""
         return self._is_speech_active
 
+    @property
+    def using_silero(self) -> bool:
+        """Returns True if Silero VAD ONNX is currently active."""
+        return self._silero_session is not None
+
     def reset(self) -> None:
         """Resets the internal tracking state between conversational turns."""
         self._is_speech_active = False
         self._speech_duration_ms = 0.0
         self._silence_duration_ms = 0.0
+        self._h.fill(0.0)
+        self._c.fill(0.0)
 
     def process_frame(self, pcm_bytes: bytes, frame_duration_ms: float = 30.0) -> VADFrameResult:
         """
         Processes an audio frame and determines speech presence and endpoint status.
+        Uses Silero VAD neural network if loaded; falls back to RMS thresholding.
 
         Args:
             pcm_bytes: Raw 16-bit mono PCM bytes for this frame.
@@ -107,7 +153,35 @@ class VoiceActivityDetector:
             VADFrameResult with speech state, RMS energy, and endpoint signal.
         """
         rms = compute_rms(pcm_bytes)
-        is_speech = rms >= self.speech_threshold_rms
+        speech_prob = 0.0
+        is_speech = False
+
+        if self._silero_session is not None and len(pcm_bytes) > 0:
+            try:
+                # Convert 16-bit signed PCM to float32 normalized [-1.0, 1.0]
+                audio_float = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+                tensor_input = np.expand_dims(audio_float, axis=0)  # Shape [1, samples]
+
+                out, self._h, self._c = self._silero_session.run(
+                    None,
+                    {
+                        "input": tensor_input,
+                        "sr": self._sample_rate_tensor,
+                        "h": self._h,
+                        "c": self._c,
+                    },
+                )
+                speech_prob = float(out[0][0])
+                is_speech = speech_prob >= self.silero_threshold
+            except Exception as e:
+                logger.debug(f"Silero VAD inference failed: {e}. Falling back to RMS.")
+                is_speech = rms >= self.speech_threshold_rms
+                speech_prob = 1.0 if is_speech else 0.0
+        else:
+            # Fallback to RMS thresholding
+            is_speech = rms >= self.speech_threshold_rms
+            speech_prob = 1.0 if is_speech else 0.0
+
         is_endpoint = False
 
         if is_speech:
@@ -125,6 +199,10 @@ class VoiceActivityDetector:
                 if self._silence_duration_ms >= self.silence_timeout_ms:
                     is_endpoint = True
                     self._is_speech_active = False
+            else:
+                # FIX: Reset speech accumulation during silence before speech becomes active
+                # This prevents isolated noise clicks from accumulating across silence into false speech onset
+                self._speech_duration_ms = 0.0
 
         return VADFrameResult(
             is_speech=is_speech,
@@ -132,4 +210,5 @@ class VoiceActivityDetector:
             rms=rms,
             speech_duration_ms=self._speech_duration_ms,
             silence_duration_ms=self._silence_duration_ms,
+            speech_probability=speech_prob,
         )

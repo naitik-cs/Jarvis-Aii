@@ -141,6 +141,10 @@ class OpenWakeWordDetector(BaseWakeWord):
             )
             logger.info("openWakeWord model 'hey_jarvis' loaded successfully.")
 
+    def load_model(self) -> None:
+        """Preloads the openWakeWord ONNX models into memory."""
+        self._ensure_model_loaded()
+
     def process_frame(self, pcm_bytes: bytes) -> WakeWordResult:
         """
         Processes a raw 16-bit 16kHz mono audio chunk.
