@@ -195,6 +195,35 @@ def test_microphone_device_error_handling() -> bool:
         return True
 
 
+def test_audio_capture_uses_raw_input_stream() -> bool:
+    """Verifies that AudioCapture uses sd.RawInputStream and listeners receive chunk_bytes frames."""
+    print("-> [Unit Test] Verifying AudioCapture uses RawInputStream and emits chunk_bytes...")
+    capture = AudioCapture(sample_rate=16000, chunk_ms=30)
+    received_frames: list[bytes] = []
+    capture.add_listener(lambda f: received_frames.append(f))
+
+    with patch("sounddevice.RawInputStream") as mock_raw_stream:
+        mock_instance = MagicMock()
+        mock_raw_stream.return_value = mock_instance
+
+        capture.start()
+        assert mock_raw_stream.called, "AudioCapture must instantiate sounddevice.RawInputStream"
+
+        callback = mock_raw_stream.call_args[1]["callback"]
+        raw_buffer = b"\x07\x00" * capture.chunk_samples
+        callback(raw_buffer, capture.chunk_samples, None, None)
+
+        assert len(received_frames) == 1
+        assert len(received_frames[0]) == capture.chunk_bytes
+        assert received_frames[0] == raw_buffer
+
+        capture.stop()
+        assert mock_instance.close.called
+
+    print("   [PASS] AudioCapture confirmed using RawInputStream with exact chunk_bytes frame delivery.")
+    return True
+
+
 def run_live_microphone_demo() -> None:
     """Interactive live test: records from microphone and monitors RMS and VAD in real-time."""
     print("\n" + "=" * 60)
@@ -241,6 +270,7 @@ def run_all_tests() -> bool:
         test_stt_model_download_guard,
         test_stt_transcription_with_mocked_model,
         test_microphone_device_error_handling,
+        test_audio_capture_uses_raw_input_stream,
     ]
 
     all_passed = True

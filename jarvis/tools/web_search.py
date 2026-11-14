@@ -4,6 +4,7 @@ Requires active internet connection. Blocked when running in offline mode.
 """
 
 from typing import Any
+import warnings
 
 from duckduckgo_search import DDGS
 
@@ -47,12 +48,13 @@ def web_search(query: str, max_results: int = 3) -> str:
 
     try:
         results = []
-        with DDGS() as ddgs:
-            for r in ddgs.text(clean_query, max_results=max_results):
-                title = r.get("title", "").strip()
-                body = r.get("body", "").strip()
-                if body:
-                    results.append(f"- {title}: {body}")
+        with warnings.catch_warnings():
+            with DDGS() as ddgs:
+                for r in ddgs.text(clean_query, max_results=max_results):
+                    title = r.get("title", "").strip()
+                    body = r.get("body", "").strip()
+                    if body:
+                        results.append(f"- {title}: {body}")
 
         if not results:
             return f"No search results found for '{clean_query}'."

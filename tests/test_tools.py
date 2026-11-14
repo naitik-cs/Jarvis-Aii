@@ -139,6 +139,27 @@ def test_read_only_tools_execution() -> bool:
     return True
 
 
+def test_web_search_preserves_warning_filters() -> bool:
+    """Verifies that duckduckgo_search DDGS initialization does not permanently alter warnings.filters."""
+    print("-> [Unit Test] Verifying warnings.filters is unchanged after web_search()...")
+    import warnings
+    from jarvis.tools.web_search import web_search
+
+    initial_filters = list(warnings.filters)
+
+    with patch("duckduckgo_search.DDGS.text", return_value=[{"title": "Test Title", "body": "Test Body"}]):
+        res = web_search("python test query")
+        assert "Web search results" in res
+
+    current_filters = list(warnings.filters)
+    assert current_filters == initial_filters, (
+        f"warnings.filters was altered by web_search!\nBefore: {initial_filters}\nAfter: {current_filters}"
+    )
+
+    print("   [PASS] warnings.filters preserved cleanly after web_search execution.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -153,6 +174,7 @@ def run_all_tests() -> bool:
         test_confirmation_gate_executes_when_approved,
         test_offline_mode_blocks_web_search,
         test_read_only_tools_execution,
+        test_web_search_preserves_warning_filters,
     ]
 
     all_passed = True

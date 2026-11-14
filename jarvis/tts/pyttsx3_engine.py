@@ -18,6 +18,19 @@ from jarvis.utils.logger import get_logger
 logger = get_logger("jarvis.tts.pyttsx3")
 
 
+def _ensure_com_initialized() -> None:
+    """Initializes COM for the current thread on Windows."""
+    try:
+        import pythoncom
+        pythoncom.CoInitialize()
+    except Exception:
+        try:
+            import comtypes
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+
+
 class Pyttsx3Engine(BaseTTS):
     """
     Offline speech synthesizer utilizing the native Windows SAPI5 subsystem.
@@ -48,6 +61,7 @@ class Pyttsx3Engine(BaseTTS):
         """Verifies SAPI5 initialization."""
         try:
             with self._lock:
+                _ensure_com_initialized()
                 engine = pyttsx3.init()
                 return engine is not None
         except Exception as e:
@@ -59,6 +73,7 @@ class Pyttsx3Engine(BaseTTS):
         voices_list: list[dict[str, Any]] = []
         try:
             with self._lock:
+                _ensure_com_initialized()
                 engine = pyttsx3.init()
                 voices = engine.getProperty("voices")
                 for v in voices:
@@ -104,6 +119,7 @@ class Pyttsx3Engine(BaseTTS):
 
         try:
             with self._lock:
+                _ensure_com_initialized()
                 # Initialize per synthesis to guarantee clean COM state in multi-threaded environments
                 engine = pyttsx3.init()
                 if self._voice_id:

@@ -329,6 +329,30 @@ def test_pipelined_sentence_synthesis_and_playback() -> bool:
     return True
 
 
+def test_single_instance_guard() -> bool:
+    """Verifies that SingleInstanceLock blocks a second concurrent instance."""
+    print("-> [Unit Test] Verifying SingleInstanceLock guard...")
+    from jarvis.utils.lock import SingleInstanceLock
+
+    lock1 = SingleInstanceLock(mutex_name="Local\\JarvisTestInstanceMutex_UnitTesting")
+    lock2 = SingleInstanceLock(mutex_name="Local\\JarvisTestInstanceMutex_UnitTesting")
+
+    acquired1 = lock1.acquire()
+    assert acquired1 is True, "First instance must successfully acquire lock"
+
+    acquired2 = lock2.acquire()
+    assert acquired2 is False, "Second instance must be rejected while first is running"
+
+    lock1.release()
+
+    acquired3 = lock2.acquire()
+    assert acquired3 is True, "Instance must successfully acquire lock after prior instance released"
+
+    lock2.release()
+    print("   [PASS] SingleInstanceLock successfully prevented concurrent instances.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -345,6 +369,7 @@ def run_all_tests() -> bool:
         test_orchestrator_learns_and_recalls_user_name,
         test_idle_transition_clears_audio_queue_and_wake_buffers,
         test_pipelined_sentence_synthesis_and_playback,
+        test_single_instance_guard,
     ]
 
     all_passed = True

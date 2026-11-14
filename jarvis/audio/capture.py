@@ -144,7 +144,7 @@ class AudioCapture:
             return
 
         try:
-            self._stream = sd.InputStream(
+            self._stream = sd.RawInputStream(
                 samplerate=self.sample_rate,
                 channels=self.channels,
                 dtype="int16",

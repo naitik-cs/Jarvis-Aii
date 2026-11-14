@@ -19,6 +19,7 @@ from jarvis.orchestrator import AssistantOrchestrator, AssistantState
 from jarvis.stt.whisper_engine import FasterWhisperEngine
 from jarvis.tools.registry import default_registry
 from jarvis.tts.manager import TTSManager
+from jarvis.utils.lock import SingleInstanceLock
 from jarvis.utils.logger import get_logger, setup_logging
 from jarvis.wake_word.detector import OpenWakeWordDetector
 
@@ -173,48 +174,61 @@ def main() -> None:
     setup_logging(log_level=log_level)
     logger = get_logger("jarvis.main")
 
-    # Configure operational profile explicitly based on --mode
-    is_offline = (args.mode == "offline")
-    tts_engine_type = "pyttsx3" if is_offline else "edge"
-    allow_online = not is_offline
-
-    default_registry.is_offline = is_offline
-    audio_player = AudioPlayer()
-    tts_manager = TTSManager(
-        engine_type=tts_engine_type,
-        player=audio_player,
-        allow_online=allow_online,
-    )
-    context_manager = ContextManager()
-
-    print_status_summary(args.mode, args.text_only, args.model, tts_manager.active_engine_name)
-
-    # Pre-flight: Check local Ollama service availability
-    ollama_client = OllamaClient(model=args.model)
-    if not ollama_client.is_available():
+    # Single-instance guard: Prevent multiple JARVIS instances from conflicting
+    instance_lock = SingleInstanceLock()
+    if not instance_lock.acquire():
         print(
-            "\n[ERROR] Unable to connect to local Ollama service at "
-            f"{settings.ollama_base_url}.\n"
-            "Please ensure Ollama is installed and running:\n"
-            "  1. Start Ollama from your Windows Start Menu, or\n"
-            "  2. Run 'ollama serve' in another terminal.\n"
+            "\n[ERROR] Another instance of JARVIS is already running.\n"
+            "Only one instance may run at a time to prevent audio device and command conflicts.\n"
+            "Exiting.\n"
         )
         sys.exit(1)
 
-    enable_voice = not args.no_voice
-    orchestrator = AssistantOrchestrator(
-        ollama=ollama_client,
-        tts=tts_manager,
-        player=audio_player,
-        context=context_manager,
-        registry=default_registry,
-        enable_voice_output=enable_voice,
-    )
+    try:
+        # Configure operational profile explicitly based on --mode
+        is_offline = (args.mode == "offline")
+        tts_engine_type = "pyttsx3" if is_offline else "edge"
+        allow_online = not is_offline
 
-    if args.text_only:
-        run_text_cli_loop(orchestrator)
-    else:
-        run_voice_loop(orchestrator)
+        default_registry.is_offline = is_offline
+        audio_player = AudioPlayer()
+        tts_manager = TTSManager(
+            engine_type=tts_engine_type,
+            player=audio_player,
+            allow_online=allow_online,
+        )
+        context_manager = ContextManager()
+
+        print_status_summary(args.mode, args.text_only, args.model, tts_manager.active_engine_name)
+
+        # Pre-flight: Check local Ollama service availability
+        ollama_client = OllamaClient(model=args.model)
+        if not ollama_client.is_available():
+            print(
+                "\n[ERROR] Unable to connect to local Ollama service at "
+                f"{settings.ollama_base_url}.\n"
+                "Please ensure Ollama is installed and running:\n"
+                "  1. Start Ollama from your Windows Start Menu, or\n"
+                "  2. Run 'ollama serve' in another terminal.\n"
+            )
+            sys.exit(1)
+
+        enable_voice = not args.no_voice
+        orchestrator = AssistantOrchestrator(
+            ollama=ollama_client,
+            tts=tts_manager,
+            player=audio_player,
+            context=context_manager,
+            registry=default_registry,
+            enable_voice_output=enable_voice,
+        )
+
+        if args.text_only:
+            run_text_cli_loop(orchestrator)
+        else:
+            run_voice_loop(orchestrator)
+    finally:
+        instance_lock.release()
 
 
 if __name__ == "__main__":

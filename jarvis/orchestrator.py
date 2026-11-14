@@ -90,6 +90,7 @@ class AssistantOrchestrator:
 
         # Thread coordination
         self._is_running = False
+        self._stop_event = threading.Event()
         self._audio_queue: queue.Queue[bytes] = queue.Queue(maxsize=150)
         self._worker_thread: threading.Thread | None = None
 
@@ -161,6 +162,7 @@ class AssistantOrchestrator:
 
         logger.info("Starting JARVIS Assistant Orchestrator...")
         self._is_running = True
+        self._stop_event.clear()
         self.set_state(AssistantState.IDLE)
         self._drain_audio_and_clear_wake_buffers()
 
@@ -184,6 +186,7 @@ class AssistantOrchestrator:
 
         logger.info("Stopping JARVIS Assistant Orchestrator...")
         self._is_running = False
+        self._stop_event.set()
 
         self.capture.remove_listener(self._audio_listener_callback)
         self.capture.stop()
@@ -385,7 +388,20 @@ class AssistantOrchestrator:
 
                 def _synthesis_worker() -> None:
                     try:
+                        import pythoncom
+                        pythoncom.CoInitialize()
+                    except Exception:
+                        try:
+                            import comtypes
+                            comtypes.CoInitialize()
+                        except Exception:
+                            pass
+
+                    try:
                         for sentence in self.ollama.stream_sentences(messages=messages):
+                            if self._stop_event.is_set():
+                                break
+
                             clean_sentence = sentence.strip()
                             if not clean_sentence:
                                 continue
@@ -414,16 +430,23 @@ class AssistantOrchestrator:
                 synth_thread.start()
 
                 # Play synthesized audio chunks in order from the queue
-                while True:
-                    audio_path = audio_play_queue.get()
-                    if audio_path is None:
+                while not self._stop_event.is_set():
+                    try:
+                        audio_path = audio_play_queue.get(timeout=0.2)
+                    except queue.Empty:
+                        if not synth_thread.is_alive():
+                            break
+                        continue
+
+                    if audio_path is None or self._stop_event.is_set():
                         break
+
                     try:
                         self.player.play(audio_path, blocking=True, auto_cleanup=True)
                     except Exception as e:
                         logger.warning(f"Failed to play synthesized audio '{audio_path}': {e}")
 
-                synth_thread.join(timeout=30.0)
+                synth_thread.join(timeout=2.0)
 
                 # 4. Enforce Acoustic Echo Cooldown after speech ends
                 self.set_state(AssistantState.COOLDOWN)
