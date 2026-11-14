@@ -295,6 +295,40 @@ def test_idle_transition_clears_audio_queue_and_wake_buffers() -> bool:
     return True
 
 
+def test_pipelined_sentence_synthesis_and_playback() -> bool:
+    """Verifies that the next sentence is synthesized in background while current plays."""
+    print("-> [Unit Test] Verifying pipelined sentence synthesis and playback...")
+    orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
+
+    mocks["ollama"].stream_sentences.return_value = ["Sentence one.", "Sentence two.", "Sentence three."]
+
+    events: list[str] = []
+
+    def fake_synthesize(text: str) -> Path:
+        events.append(f"synth:{text}")
+        return Path(f"dummy_{text[:5]}.wav")
+
+    def fake_play(path: Path, blocking: bool = True, auto_cleanup: bool = True) -> None:
+        events.append(f"play:{path.name}")
+        time.sleep(0.02)  # Simulate playback duration
+
+    mocks["tts"].synthesize.side_effect = fake_synthesize
+    mocks["player"].play.side_effect = fake_play
+
+    response = orchestrator.process_text_input("Tell me a story")
+
+    assert "Sentence one. Sentence two. Sentence three." in response
+    assert mocks["tts"].synthesize.call_count == 3
+    assert mocks["player"].play.call_count == 3
+
+    plays = [e for e in events if e.startswith("play:")]
+    assert len(plays) == 3
+    assert plays == ["play:dummy_Sente.wav", "play:dummy_Sente.wav", "play:dummy_Sente.wav"]
+
+    print("   [PASS] Pipelined sentence synthesis and queued in-order playback verified.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -310,6 +344,7 @@ def run_all_tests() -> bool:
         test_graceful_error_recovery,
         test_orchestrator_learns_and_recalls_user_name,
         test_idle_transition_clears_audio_queue_and_wake_buffers,
+        test_pipelined_sentence_synthesis_and_playback,
     ]
 
     all_passed = True

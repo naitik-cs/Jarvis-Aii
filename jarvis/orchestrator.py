@@ -381,25 +381,49 @@ class AssistantOrchestrator:
                 # Mute mic capture before generating speech (Acoustic Echo Barrier)
                 self.capture.mute()
 
-                # Stream sentences directly from Ollama
-                for sentence in self.ollama.stream_sentences(messages=messages):
-                    clean_sentence = sentence.strip()
-                    if not clean_sentence:
-                        continue
+                audio_play_queue: queue.Queue[Path | None] = queue.Queue()
 
-                    full_response_parts.append(clean_sentence)
-                    if self.on_response_sentence:
-                        try:
-                            self.on_response_sentence(clean_sentence)
-                        except Exception as e:
-                            logger.debug(f"Error in on_response_sentence callback: {e}")
-
-                    # Synthesize and speak sentence
+                def _synthesis_worker() -> None:
                     try:
-                        audio_path = self.tts.synthesize(clean_sentence)
+                        for sentence in self.ollama.stream_sentences(messages=messages):
+                            clean_sentence = sentence.strip()
+                            if not clean_sentence:
+                                continue
+
+                            full_response_parts.append(clean_sentence)
+                            if self.on_response_sentence:
+                                try:
+                                    self.on_response_sentence(clean_sentence)
+                                except Exception as e:
+                                    logger.debug(f"Error in on_response_sentence callback: {e}")
+
+                            # Synthesize sentence in background thread
+                            try:
+                                audio_path = self.tts.synthesize(clean_sentence)
+                                audio_play_queue.put(audio_path)
+                            except Exception as e:
+                                logger.warning(f"Failed to synthesize sentence '{clean_sentence}': {e}")
+                    finally:
+                        audio_play_queue.put(None)
+
+                synth_thread = threading.Thread(
+                    target=_synthesis_worker,
+                    name="JarvisTTSSynthesizer",
+                    daemon=True,
+                )
+                synth_thread.start()
+
+                # Play synthesized audio chunks in order from the queue
+                while True:
+                    audio_path = audio_play_queue.get()
+                    if audio_path is None:
+                        break
+                    try:
                         self.player.play(audio_path, blocking=True, auto_cleanup=True)
                     except Exception as e:
-                        logger.warning(f"Failed to synthesize or play sentence '{clean_sentence}': {e}")
+                        logger.warning(f"Failed to play synthesized audio '{audio_path}': {e}")
+
+                synth_thread.join(timeout=30.0)
 
                 # 4. Enforce Acoustic Echo Cooldown after speech ends
                 self.set_state(AssistantState.COOLDOWN)

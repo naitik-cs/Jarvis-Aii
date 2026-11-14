@@ -74,17 +74,26 @@ def parse_arguments() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def print_status_summary(mode: str, text_only: bool, model: str) -> None:
+def print_status_summary(mode: str, text_only: bool, model: str, active_engine: str | None = None) -> None:
     print(BANNER)
     print("-" * 65)
     print(f" OPERATIONAL PROFILE : {mode.upper()}")
+
+    engine_name = (active_engine or ("pyttsx3" if mode == "offline" else "edge")).lower()
+    if engine_name == "edge":
+        engine_desc = "Microsoft Edge Neural TTS (edge)"
+    elif engine_name == "pyttsx3":
+        engine_desc = "Windows SAPI5 (pyttsx3)"
+    else:
+        engine_desc = engine_name
+
     if mode == "offline":
         print(" PRIVACY GUARANTEE   : 100% Local / Zero Network Egress")
-        print(" SPEECH SYNTHESIS    : Windows SAPI5 (pyttsx3)")
+        print(f" SPEECH SYNTHESIS    : {engine_desc}")
         print(" WEB SEARCH          : Disabled (Offline Protection)")
     else:
         print(" PRIVACY GUARANTEE   : Hybrid (TTS & Search use HTTPS; LLM local)")
-        print(" SPEECH SYNTHESIS    : Microsoft Edge Neural TTS")
+        print(f" SPEECH SYNTHESIS    : {engine_desc}")
         print(" WEB SEARCH          : Enabled (DuckDuckGo)")
 
     print(f" LLM REASONING       : Ollama ({model})")
@@ -164,7 +173,21 @@ def main() -> None:
     setup_logging(log_level=log_level)
     logger = get_logger("jarvis.main")
 
-    print_status_summary(args.mode, args.text_only, args.model)
+    # Configure operational profile explicitly based on --mode
+    is_offline = (args.mode == "offline")
+    tts_engine_type = "pyttsx3" if is_offline else "edge"
+    allow_online = not is_offline
+
+    default_registry.is_offline = is_offline
+    audio_player = AudioPlayer()
+    tts_manager = TTSManager(
+        engine_type=tts_engine_type,
+        player=audio_player,
+        allow_online=allow_online,
+    )
+    context_manager = ContextManager()
+
+    print_status_summary(args.mode, args.text_only, args.model, tts_manager.active_engine_name)
 
     # Pre-flight: Check local Ollama service availability
     ollama_client = OllamaClient(model=args.model)
@@ -177,11 +200,6 @@ def main() -> None:
             "  2. Run 'ollama serve' in another terminal.\n"
         )
         sys.exit(1)
-
-    # Initialize subsystems
-    audio_player = AudioPlayer()
-    tts_manager = TTSManager(player=audio_player)
-    context_manager = ContextManager()
 
     enable_voice = not args.no_voice
     orchestrator = AssistantOrchestrator(

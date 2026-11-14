@@ -82,7 +82,7 @@ class TTSManager:
         except PrivacyViolationError:
             logger.warning("Online TTS blocked by privacy policy. Falling back to SAPI5.")
             return self.pyttsx3_engine.synthesize(text, output_path=output_path)
-        except TTSError as e:
+        except (TTSError, Exception) as e:
             # If online engine fails, fall back to offline SAPI5
             if engine.name == "edge":
                 logger.warning(f"Edge-TTS failed ({e}). Gracefully falling back to Windows SAPI5.")

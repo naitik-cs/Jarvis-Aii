@@ -86,6 +86,17 @@ def test_manager_forces_sapi5_in_offline_mode() -> bool:
     return True
 
 
+def test_manager_selects_edge_in_hybrid_mode() -> bool:
+    """Verifies that TTSManager selects Edge-TTS when configured for hybrid mode."""
+    print("-> [Unit Test] Verifying manager selects Edge-TTS in hybrid mode...")
+    manager = TTSManager(engine_type="edge", allow_online=True)
+    assert manager.active_engine_name == "edge", (
+        f"Expected manager to select edge in hybrid mode, got {manager.active_engine_name}"
+    )
+    print("   [PASS] Manager selected Edge-TTS for hybrid configuration.")
+    return True
+
+
 def test_audio_player_barge_in_control() -> bool:
     """Verifies non-blocking playback cancellation and barge-in state transitions."""
     print("-> [Unit Test] Verifying AudioPlayer non-blocking playback and stop() control...")
@@ -150,6 +161,7 @@ def run_all_tests() -> bool:
         test_privacy_enforcement_offline_mode,
         test_manager_fallback_on_network_error,
         test_manager_forces_sapi5_in_offline_mode,
+        test_manager_selects_edge_in_hybrid_mode,
         test_audio_player_barge_in_control,
         test_real_sapi5_synthesis,
     ]

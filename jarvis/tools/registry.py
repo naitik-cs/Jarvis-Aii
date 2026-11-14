@@ -37,8 +37,19 @@ class ToolRegistry:
     Hardcodes safety checks in application code.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, is_offline: bool | None = None) -> None:
         self._tools: dict[str, ToolDefinition] = {}
+        self._is_offline = is_offline
+
+    @property
+    def is_offline(self) -> bool:
+        if self._is_offline is not None:
+            return self._is_offline
+        return settings.is_offline()
+
+    @is_offline.setter
+    def is_offline(self, value: bool | None) -> None:
+        self._is_offline = value
 
     @property
     def registered_tools(self) -> list[str]:
@@ -81,7 +92,7 @@ class ToolRegistry:
         schemas = []
         for tool in self._tools.values():
             # Exclude online tools if running in offline mode
-            if tool.is_online and settings.is_offline():
+            if tool.is_online and self.is_offline:
                 continue
 
             schemas.append({
@@ -133,7 +144,7 @@ class ToolRegistry:
             assert_safe_argument(k, v)
 
         # 3. Privacy Policy Check (Offline vs Online)
-        if tool.is_online and settings.is_offline():
+        if tool.is_online and self.is_offline:
             msg = (
                 f"Tool '{tool.name}' requires internet connectivity and is disabled "
                 "because JARVIS is operating in offline mode."
