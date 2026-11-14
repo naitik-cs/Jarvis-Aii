@@ -99,6 +99,32 @@ READONLY_TARGETS: dict[str, list[str]] = {
         "hardware status",
         "performance stats",
     ],
+    "weather": [
+        "what is the weather",
+        "whats the weather",
+        "what's the weather",
+        "how is the weather",
+        "hows the weather",
+        "weather today",
+        "weather forecast",
+        "check weather",
+        "current weather",
+        "is it raining",
+        "will it rain",
+    ],
+    "headlines": [
+        "todays headlines",
+        "today's headlines",
+        "what are the headlines",
+        "top headlines",
+        "latest headlines",
+        "news headlines",
+        "current headlines",
+        "todays news",
+        "today's news",
+        "top news",
+        "latest news",
+    ],
 }
 
 
@@ -223,21 +249,130 @@ def resolve_fast_path(utterance: str) -> FastPathDecision | None:
                 needs_llm_summary=True,
             )
 
-    # 4. Short plain read-only requests: length must be <= 10 words
+    # 4. Calculator: Percentages, Unit Conversions, and Arithmetic
+    # 4a. Percentage query (e.g. 'what is 18 percent of 2450', '18% of 2450')
+    pct_match = re.search(
+        r"^(?:please\s+)?(?:what\s+is\s+)?(\d+(?:\.\d+)?)\s*(?:%|percent)\s+of\s+(\d+(?:\.\d+)?)$",
+        clean_lower,
+    )
+    if pct_match:
+        expr = f"{pct_match.group(1)}% of {pct_match.group(2)}"
+        logger.info(f"Fast path match: calculate percentage ('{expr}')")
+        return FastPathDecision(tool_name="calculate", arguments={"expression": expr})
+
+    # 4b. Unit conversion query (e.g. 'convert 10 miles to km', '10 miles in km')
+    conv_match = re.search(
+        r"^(?:please\s+)?(?:convert\s+)?(\d+(?:\.\d+)?)\s*([a-zA-Z/°]+)\s+(?:to|in|into)\s+([a-zA-Z/°]+)$",
+        clean_lower,
+    )
+    if conv_match:
+        logger.info(f"Fast path match: calculate unit conversion ('{clean_lower}')")
+        return FastPathDecision(tool_name="calculate", arguments={"expression": clean_lower})
+
+    # 4c. Arithmetic expressions (e.g. 'calculate 15 * 8', 'what is 50 + 20')
+    calc_match = re.search(
+        r"^(?:please\s+)?(?:calculate|solve|what\s+is)\s+((?:\(?\s*\d+(?:\.\d+)?\s*\)?\s*(?:[+\-*/^×÷]|plus|minus|times|divided\s+by)\s*)+(?:\(?\s*\d+(?:\.\d+)?\s*\)?))$",
+        clean_lower,
+    )
+    if calc_match:
+        expr = calc_match.group(1).strip()
+        logger.info(f"Fast path match: calculate arithmetic ('{expr}')")
+        return FastPathDecision(tool_name="calculate", arguments={"expression": expr})
+
+    # 5. World Clock: 'time in <place>' (e.g. 'time in Tokyo', 'what time is it in London')
+    world_time_match = re.match(
+        r"^(?:please\s+)?(?:tell\s+me\s+)?(?:what\s+time\s+is\s+it|what(?:'s|s|\s+is)\s+(?:the\s+)?(?:current\s+)?time|(?:the\s+)?(?:current\s+)?time|clock)\s+(?:in|at|for)\s+([a-zA-Z\s.-]+)$",
+        clean_lower,
+    )
+    if world_time_match:
+        place = raw[world_time_match.start(1):world_time_match.end(1)].strip()
+        place = re.sub(r"(?i)\s+(?:right\s+now|now|today|currently|please)$", "", place).strip()
+        logger.info(f"Fast path match: get_time_in ('{place}')")
+        return FastPathDecision(tool_name="get_time_in", arguments={"place": place})
+
+    short_time_match = re.match(r"^(?:current\s+)?time\s+in\s+([a-zA-Z\s.-]+)$", clean_lower)
+    if short_time_match:
+        place = raw[short_time_match.start(1):short_time_match.end(1)].strip()
+        place = re.sub(r"(?i)\s+(?:right\s+now|now|today|currently|please)$", "", place).strip()
+        logger.info(f"Fast path match: get_time_in ('{place}')")
+        return FastPathDecision(tool_name="get_time_in", arguments={"place": place})
+
+    # 6. Weather: 'weather in <place>', 'what is the weather in Delhi', 'weather forecast'
+    weather_match = re.match(
+        r"^(?:please\s+)?(?:(?:what(?:'s|\s+is)|how(?:'s|\s+is))\s+(?:the\s+)?)?weather(?:\s+forecast)?(?:\s+like)?(?:\s+(?:in|at|for)\s+([a-zA-Z\s.-]+?))?(?:\s+(today|tomorrow|day\s+after\s+tomorrow))?$",
+        clean_lower,
+    )
+    if weather_match and not clean_lower.startswith("who"):
+        place = raw[weather_match.start(1):weather_match.end(1)].strip() if weather_match.group(1) else ""
+        if place:
+            place = re.sub(r"(?i)\s+(?:right\s+now|now|currently|please)$", "", place).strip()
+        day = weather_match.group(2).strip() if weather_match.group(2) else "today"
+        logger.info(f"Fast path match: get_weather (place='{place}', day='{day}')")
+        return FastPathDecision(tool_name="get_weather", arguments={"place": place, "day": day})
+
+    if clean_lower.startswith("weather in "):
+        raw_place = raw[11:].strip()
+        place = raw_place
+        day = "today"
+        if place.lower().endswith(" tomorrow"):
+            place = place[:-9].strip()
+            day = "tomorrow"
+        elif place.lower().endswith(" today"):
+            place = place[:-6].strip()
+        place = re.sub(r"(?i)\s+(?:right\s+now|now|currently|please)$", "", place).strip()
+        logger.info(f"Fast path match: get_weather (place='{place}', day='{day}')")
+        return FastPathDecision(tool_name="get_weather", arguments={"place": place, "day": day})
+
+    # 7. News Headlines: 'today's headlines', 'news headlines', 'headlines about technology'
+    news_match = re.match(
+        r"^(?:please\s+)?(?:what\s+are\s+)?(?:today'?s\s+|the\s+|current\s+|latest\s+|top\s+)?(?:headlines|news|news\s+headlines)(?:\s+(?:about|on|regarding)\s+(.+))?$",
+        clean_lower,
+    )
+    if news_match and ("headline" in clean_lower or "news" in clean_lower):
+        topic = raw[news_match.start(1):news_match.end(1)].strip() if news_match.group(1) else ""
+        logger.info(f"Fast path match: get_headlines (topic='{topic}')")
+        return FastPathDecision(tool_name="get_headlines", arguments={"topic": topic}, needs_llm_summary=True)
+
+    # 8. Quick Facts (Wikipedia): 'who is Ada Lovelace', 'who was Albert Einstein', 'what is quantum computing'
+    who_match = re.match(
+        r"^(?:please\s+)?(?:who\s+(?:is|was)|tell\s+me\s+about)\s+([a-zA-Z0-9\s.-]+)$",
+        clean_lower,
+    )
+    if who_match:
+        topic = raw[who_match.start(1):who_match.end(1)].strip()
+        t_words = topic.lower().split()
+        if len(t_words) <= 4 and not any(w in t_words for w in ["first", "best", "last", "worst", "most", "moon", "president", "minister"]):
+            logger.info(f"Fast path match: get_summary ('{topic}')")
+            return FastPathDecision(tool_name="get_summary", arguments={"topic": topic})
+
+    what_match = re.match(r"^(?:please\s+)?what\s+(?:is|was)\s+(.+)$", clean_lower)
+    if what_match:
+        topic = raw[what_match.start(1):what_match.end(1)].strip()
+        t_words = topic.lower().split()
+        non_wiki = [
+            "time", "date", "battery", "cpu", "ram", "memory", "weather",
+            "%", "percent", "+", "-", "*", "/", "first", "best", "last", "worst", "most",
+            "further", "things", "your", "my", "this", "that"
+        ]
+        if len(t_words) <= 4 and not any(k in topic.lower() for k in non_wiki):
+            logger.info(f"Fast path match: get_summary ('{topic}')")
+            return FastPathDecision(tool_name="get_summary", arguments={"topic": topic})
+
+    # 9. Short plain read-only requests: length must be <= 10 words
     if len(words) > 10:
         return None
 
     # Explanatory, comparative, or analytical questions must go to LLM
-    if words[0] in ["why", "how", "explain", "describe", "who", "what causes"] and words[:2] != ["how", "much"]:
+    if words[0] in ["why", "how", "explain", "describe", "what causes"] and words[:2] not in (["how", "much"], ["how", "is"]):
         return None
 
-    # Check for place or timezone indicators (e.g. 'what time is it in Tokyo' -> goes to LLM)
+    # Check for place or timezone indicators (if not already handled by world clock/weather)
     if re.search(r"\b(in|at)\s+[a-z]+", clean_lower):
         return None
-    if any(tz in clean_lower for tz in ["gmt", "utc", "timezone", "time zone", "est", "pst", "cst", "tokyo", "london", "paris", "york"]):
+    if any(tz in clean_lower for tz in ["gmt", "utc", "timezone", "time zone", "est", "pst", "cst"]):
         return None
 
-    # 5. Fuzzy match read-only targets (difflib)
+    # 10. Fuzzy match read-only targets (difflib)
     fuzzy_match = _match_fuzzy_readonly(clean_lower, words)
     if fuzzy_match:
         cat, score = fuzzy_match
@@ -256,6 +391,10 @@ def resolve_fast_path(utterance: str) -> FastPathDecision | None:
                 arguments={},
                 response_filter=None,
             )
+        elif cat == "weather":
+            return FastPathDecision(tool_name="get_weather", arguments={"place": "", "day": "today"})
+        elif cat == "headlines":
+            return FastPathDecision(tool_name="get_headlines", arguments={"topic": ""}, needs_llm_summary=True)
 
     return None
 
@@ -264,6 +403,18 @@ def resolve_fast_path(utterance: str) -> FastPathDecision | None:
 INTENT_PATTERNS: dict[str, re.Pattern[str]] = {
     "time": re.compile(
         r"\b(time|date|day of the week|what day|today'?s date|clock|current time)\b",
+        re.IGNORECASE,
+    ),
+    "weather": re.compile(
+        r"\b(weather|temperature|forecast|rain|rainy|sunny|humid|humidity|climate)\b",
+        re.IGNORECASE,
+    ),
+    "news": re.compile(
+        r"\b(headline|headlines|news|current events|breaking news)\b",
+        re.IGNORECASE,
+    ),
+    "calc": re.compile(
+        r"\b(calculate|solve)\b|\b\d+\s*(?:%|percent)\s+of\b|\bconvert\s+\d+\b",
         re.IGNORECASE,
     ),
     "metrics": re.compile(
@@ -291,6 +442,9 @@ INTENT_PATTERNS: dict[str, re.Pattern[str]] = {
 
 INTENT_TOOL_MAPPING: dict[str, list[str]] = {
     "time": ["get_system_time"],
+    "weather": ["get_weather"],
+    "news": ["get_headlines"],
+    "calc": ["calculate"],
     "metrics": ["get_system_metrics"],
     "launch": ["launch_approved_app"],
     "volume": ["set_system_volume"],

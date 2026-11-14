@@ -127,7 +127,7 @@ def test_process_text_input_tool_execution() -> bool:
     print("-> [Unit Test] Verifying tool execution interception in reasoning pipeline...")
     orchestrator, mocks = _create_mocked_orchestrator(enable_voice=False)
 
-    # Use a query mentioning a location so it routes to Ollama rather than fast-path
+    # Use a non-fast-path query matching intent 'search' so it routes to Ollama
     # Mock Ollama stream_chat to return a tool call for web_search
     mocks["ollama"].stream_chat.return_value = [
         (
@@ -136,27 +136,27 @@ def test_process_text_input_tool_execution() -> bool:
                 {
                     "function": {
                         "name": "web_search",
-                        "arguments": {"query": "current time in Tokyo"},
+                        "arguments": {"query": "current population of Tokyo"},
                     }
                 }
             ],
         )
     ]
     # Mock final Ollama streaming response after web search output is injected
-    mocks["ollama"].stream_sentences.return_value = ["The current time in Tokyo is 2:30 AM."]
+    mocks["ollama"].stream_sentences.return_value = ["The current population of Tokyo is roughly 14 million."]
 
     tool_runs: list[tuple[str, str]] = []
     orchestrator.on_tool_executed = lambda name, args, res: tool_runs.append((name, res))
 
     orchestrator.registry.is_offline = False
     with patch.object(ToolRegistry, "enable_web_search", new_callable=PropertyMock, return_value=True), \
-         patch("jarvis.tools.web_search.web_search", return_value="Search result: Tokyo time is 2:30 AM"):
+         patch("jarvis.tools.web_search.web_search", return_value="Search result: Tokyo population is 14 million"):
 
-        response = orchestrator.process_text_input("what is the time in Tokyo right now?")
+        response = orchestrator.process_text_input("can you look up the population of Tokyo online?")
 
     assert len(tool_runs) == 1
     assert tool_runs[0][0] == "web_search"
-    assert response == "The current time in Tokyo is 2:30 AM."
+    assert response == "The current population of Tokyo is roughly 14 million."
 
     print("   [PASS] Ollama web_search tool call successfully intercepted, executed, and summarized.")
     return True
@@ -399,7 +399,7 @@ def test_single_streaming_direct_response_no_regeneration() -> bool:
     print("-> [Unit Test] Verifying single streaming LLM call with no tool call...")
     orchestrator, mocks = _create_mocked_orchestrator(enable_voice=True)
 
-    # User asks a query matching intent 'time' that mentions places, routing to Ollama stream_chat
+    # User asks a query matching intent 'search' that routes to Ollama stream_chat
     # stream_chat directly yields text tokens
     mocks["ollama"].stream_chat.return_value = [
         ("token", "It "),
@@ -408,7 +408,7 @@ def test_single_streaming_direct_response_no_regeneration() -> bool:
     ]
     mocks["tts"].synthesize.return_value = Path("dummy.wav")
 
-    response = orchestrator.process_text_input("what is the time in Tokyo right now?")
+    response = orchestrator.process_text_input("can you look up the population of Tokyo online?")
 
     assert "It is currently 3 PM." in response
     # CRITICAL: Verify NO second call to stream_sentences was made!
@@ -578,10 +578,17 @@ def test_fast_path_unambiguous_commands() -> bool:
         assert "Python 3.14 includes deferred evaluation." in res_search
         assert mocks["ollama"].stream_sentences.call_count == 1
 
-    # 8. "What time is it in Tokyo?" -> place mentioned, NOT fast path, routes to LLM
-    mocks["ollama"].stream_chat.return_value = [("token", "It is 2 AM in Tokyo.")]
-    res_tokyo = orchestrator.process_text_input("What time is it in Tokyo?")
-    assert "Tokyo" in res_tokyo
+    # 8. "What time is it in Tokyo?" -> fast path get_time_in (zero Llama calls)
+    with patch.object(orchestrator.registry, "execute", return_value="The current time in Tokyo is 2:00 AM on Sunday, 15 November 2026."):
+        res_tokyo = orchestrator.process_text_input("What time is it in Tokyo?")
+        assert "tokyo" in res_tokyo.lower()
+        assert mocks["ollama"].stream_chat.call_count == 0
+
+    # 9. Complex/explanatory query goes to LLM stream_chat:
+    mocks["ollama"].stream_chat.return_value = [("token", "Lithium-ion batteries deplete faster under heavy workloads.")]
+    res_why = orchestrator.process_text_input("Why does the battery drain fast when gaming?")
+    assert "batteries" in res_why.lower()
+    assert mocks["ollama"].stream_chat.call_count == 1
 
     print("   [PASS] Fast path unambiguous commands executed with zero LLM calls and correct filtering.")
     return True

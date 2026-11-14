@@ -8,6 +8,7 @@ from jarvis.tools.safety import PermissionLevel, SafetyViolationError
 import jarvis.tools.system_control
 import jarvis.tools.web_search
 import jarvis.tools.memory_tools
+import jarvis.tools.live_info
 
 __all__ = [
     "ToolDefinition",

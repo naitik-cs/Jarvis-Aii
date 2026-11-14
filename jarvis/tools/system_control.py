@@ -174,9 +174,9 @@ APPROVED_APPLICATIONS: dict[str, str] = {
     is_online=False,
 )
 def get_system_time() -> str:
-    """Returns human-readable system time and date."""
+    """Returns human-readable system time and date in Day-Month-Year order."""
     now = datetime.now()
-    formatted = now.strftime("%A, %B %d, %Y at %I:%M %p")
+    formatted = now.strftime("%A, %d %B %Y at %I:%M %p")
     return f"The current system time is {formatted}."
 
 

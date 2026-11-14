@@ -535,28 +535,37 @@ class AssistantOrchestrator:
                 sentence_stream = [final_text]
 
             elif fast_decision and fast_decision.needs_llm_summary:
+                tool_to_run = fast_decision.tool_name
                 logger.info(
-                    f"Fast path web search for '{clean_prompt}': executing 'web_search' "
+                    f"Fast path {tool_to_run} for '{clean_prompt}': executing '{tool_to_run}' "
                     f"with args: {fast_decision.arguments}"
                 )
                 self.set_state(AssistantState.TOOL_EXECUTION)
                 tool_output = self.registry.execute(
-                    tool_name="web_search",
+                    tool_name=tool_to_run,
                     arguments=fast_decision.arguments,
                     confirmation_handler=self.confirmation_handler,
                 )
                 if self.on_tool_executed:
                     try:
-                        self.on_tool_executed("web_search", fast_decision.arguments, tool_output)
+                        self.on_tool_executed(tool_to_run, fast_decision.arguments, tool_output)
                     except Exception as e:
                         logger.debug(f"Error in on_tool_executed callback: {e}")
 
-                # One Llama call to summarize search results
+                # One Llama call to summarize results
                 messages = self.context.build_prompt_messages(clean_prompt)
                 messages.append({"role": "tool", "content": tool_output})
+                if tool_to_run == "get_headlines":
+                    summary_prompt = (
+                        f"Briefly present these news headlines for: '{clean_prompt}'. "
+                        "Be concise, include the source attribution for each headline, and do not add or invent any facts."
+                    )
+                else:
+                    summary_prompt = f"Briefly summarize the search results for: '{clean_prompt}'. Be concise and direct."
+
                 messages.append({
                     "role": "user",
-                    "content": f"Briefly summarize the search results for: '{clean_prompt}'. Be concise and direct.",
+                    "content": summary_prompt,
                 })
                 sentence_stream = self.ollama.stream_sentences(messages=messages)
 
@@ -587,7 +596,7 @@ class AssistantOrchestrator:
                         })
 
                         tool_outputs: list[str] = []
-                        has_web_search = False
+                        has_summary_tool = False
                         for tc in tool_calls:
                             fn = tc.get("function", {})
                             t_name = fn.get("name", "")
@@ -612,17 +621,17 @@ class AssistantOrchestrator:
                                     logger.debug(f"Error in on_tool_executed callback: {e}")
 
                             tool_outputs.append(tool_output)
-                            if t_name == "web_search":
-                                has_web_search = True
+                            if t_name in ("web_search", "get_headlines"):
+                                has_summary_tool = True
 
                             messages.append({
                                 "role": "tool",
                                 "content": tool_output,
                             })
 
-                        # Rule 2: Only web_search results go back to Llama for a summary.
+                        # Only web_search and get_headlines results go back to Llama for a summary.
                         # For every other tool, speak the tool's own output sentence directly.
-                        if has_web_search:
+                        if has_summary_tool:
                             sentence_stream = self.ollama.stream_sentences(messages=messages)
                         else:
                             sentence_stream = [out for out in tool_outputs if out.strip()]

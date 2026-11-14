@@ -271,9 +271,16 @@ def test_fuzzy_intent_matching_and_fast_path() -> bool:
     assert resolve_fast_path("set volume to loud") is None
     assert resolve_fast_path("set volume to 120") is None
 
-    # 6. Place mentioned in time query goes to Llama (None)
-    assert resolve_fast_path("What time is it in Tokyo?") is None
-    assert resolve_fast_path("What time is it in London?") is None
+    # 6. Place mentioned in time query goes to get_time_in fast path (Phase 8 replacement)
+    dec_tokyo = resolve_fast_path("What time is it in Tokyo?")
+    assert dec_tokyo is not None
+    assert dec_tokyo.tool_name == "get_time_in"
+    assert dec_tokyo.arguments == {"place": "Tokyo"}
+
+    dec_london = resolve_fast_path("What time is it in London?")
+    assert dec_london is not None
+    assert dec_london.tool_name == "get_time_in"
+    assert dec_london.arguments == {"place": "London"}
 
     # 7. filter_system_metrics verifies metric isolation
     sample_metrics = "CPU usage is at 12.0%. RAM usage is 40.0% (6.4 GB of 16.0 GB). Battery is at 95% (plugged in)."

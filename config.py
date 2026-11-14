@@ -133,6 +133,21 @@ class Settings:
     hud_port: int = field(default_factory=lambda: _get_env_int("HUD_PORT", 8765))
     hud_theme: str = field(default_factory=lambda: _get_env_str("HUD_THEME", "iris").lower())
 
+    # Live Information & Location
+    home_city: str = field(default_factory=lambda: _get_env_str("HOME_CITY", "Alwar"))
+    news_feed_url: str = field(
+        default_factory=lambda: _get_env_str(
+            "NEWS_FEED_URL",
+            "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
+        )
+    )
+    news_topic_feed_url: str = field(
+        default_factory=lambda: _get_env_str(
+            "NEWS_TOPIC_FEED_URL",
+            "https://news.google.com/rss/search?q={topic}&hl=en-IN&gl=IN&ceid=IN:en",
+        )
+    )
+
     # Logging
     log_level: str = field(default_factory=lambda: _get_env_str("LOG_LEVEL", "INFO").upper())
     log_file_path: Path = field(default_factory=lambda: LOGS_DIR / "jarvis.log")
