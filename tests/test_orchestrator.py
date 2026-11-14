@@ -268,6 +268,33 @@ def test_orchestrator_learns_and_recalls_user_name() -> bool:
     return True
 
 
+def test_idle_transition_clears_audio_queue_and_wake_buffers() -> bool:
+    """Verifies that transitioning to IDLE drains the audio queue and clears wake model buffers."""
+    print("-> [Unit Test] Verifying IDLE transition clears audio queue and wake buffers...")
+    orchestrator, mocks = _create_mocked_orchestrator()
+
+    # Pre-populate audio queue
+    for _ in range(5):
+        orchestrator._audio_queue.put(b"\x00" * 960)
+
+    assert not orchestrator._audio_queue.empty()
+
+    # Transition to THINKING, then add frames captured during thinking
+    orchestrator.set_state(AssistantState.THINKING)
+    for _ in range(5):
+        orchestrator._audio_queue.put(b"\x00" * 960)
+
+    # Transition to IDLE
+    orchestrator.set_state(AssistantState.IDLE)
+
+    assert orchestrator._audio_queue.empty(), "Audio queue must be empty when returning to IDLE"
+    assert (
+        mocks["wake"].clear_buffers.called or mocks["wake"].reset.called
+    ), "Wake detector buffers must be cleared when returning to IDLE"
+    print("   [PASS] Audio queue emptied and wake buffers cleared on IDLE transition.")
+    return True
+
+
 def run_all_tests() -> bool:
     setup_logging(log_level="WARNING")
     print("=" * 70)
@@ -282,6 +309,7 @@ def run_all_tests() -> bool:
         test_wake_word_worker_activation,
         test_graceful_error_recovery,
         test_orchestrator_learns_and_recalls_user_name,
+        test_idle_transition_clears_audio_queue_and_wake_buffers,
     ]
 
     all_passed = True

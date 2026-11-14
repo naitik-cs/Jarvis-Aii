@@ -82,3 +82,8 @@ class BaseWakeWord(ABC):
     def reset(self) -> None:
         """Resets detection buffers and refractory timers."""
         pass
+
+    def clear_buffers(self) -> None:
+        """Clears audio and prediction buffers without resetting the refractory timer."""
+        self.reset()
+

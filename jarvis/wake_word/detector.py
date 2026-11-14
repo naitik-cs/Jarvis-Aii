@@ -50,6 +50,7 @@ class OpenWakeWordDetector(BaseWakeWord):
         self._model: Any = None
         self._lock = threading.Lock()
         self._last_trigger_time = 0.0
+        self._audio_buffer = bytearray()
 
     @property
     def name(self) -> str:
@@ -91,12 +92,18 @@ class OpenWakeWordDetector(BaseWakeWord):
         )
         return has_pkg or has_local
 
+    def clear_buffers(self) -> None:
+        """Clears internal audio accumulator and wake-word model prediction/feature buffers."""
+        with self._lock:
+            self._audio_buffer.clear()
+            if self._model is not None and hasattr(self._model, "reset"):
+                self._model.reset()
+
     def reset(self) -> None:
         """Resets refractory timer and internal audio buffers."""
         with self._lock:
             self._last_trigger_time = 0.0
-            if self._model is not None and hasattr(self._model, "reset"):
-                self._model.reset()
+            self.clear_buffers()
 
     def download_model(self) -> None:
         """Explicitly downloads openWakeWord 'hey_jarvis' models."""
@@ -136,7 +143,8 @@ class OpenWakeWordDetector(BaseWakeWord):
 
     def process_frame(self, pcm_bytes: bytes) -> WakeWordResult:
         """
-        Processes a single 16-bit 16kHz mono audio chunk.
+        Processes a raw 16-bit 16kHz mono audio chunk.
+        Accumulates incoming frames into 1280-sample blocks before calling predict().
 
         Returns:
             WakeWordResult with detected flag and confidence score.
@@ -147,32 +155,56 @@ class OpenWakeWordDetector(BaseWakeWord):
         now = time.time()
         # Refractory period check: Block re-triggers within lockout window
         if now - self._last_trigger_time < self._refractory_period_seconds:
+            with self._lock:
+                self._audio_buffer.clear()
             return WakeWordResult(detected=False, confidence=0.0, wake_phrase=self._wake_phrase)
 
         self._ensure_model_loaded()
 
+        chunk_bytes = 1280 * 2  # 1280 samples * 2 bytes/sample (16-bit mono) = 2560 bytes
+
         try:
-            # Convert 16-bit PCM bytes to int16 numpy array
-            audio_array = np.frombuffer(pcm_bytes, dtype=np.int16)
-
             with self._lock:
-                prediction = self._model.predict(audio_array)
+                self._audio_buffer.extend(pcm_bytes)
 
-                # Get confidence score for hey_jarvis
-                score = 0.0
-                for model_key, val in prediction.items():
-                    if "jarvis" in model_key.lower():
-                        score = float(val)
+                if len(self._audio_buffer) < chunk_bytes:
+                    return WakeWordResult(
+                        detected=False,
+                        confidence=0.0,
+                        wake_phrase=self._wake_phrase,
+                    )
+
+                detected = False
+                last_score = 0.0
+
+                while len(self._audio_buffer) >= chunk_bytes:
+                    chunk = bytes(self._audio_buffer[:chunk_bytes])
+                    del self._audio_buffer[:chunk_bytes]
+
+                    audio_array = np.frombuffer(chunk, dtype=np.int16)
+                    prediction = self._model.predict(audio_array)
+
+                    # Get confidence score for hey_jarvis
+                    score = 0.0
+                    for model_key, val in prediction.items():
+                        if "jarvis" in model_key.lower():
+                            score = float(val)
+                            break
+
+                    last_score = score
+                    if score >= self._confidence_threshold:
+                        detected = True
+                        self._last_trigger_time = now
+                        logger.info(f"Wake word '{self._wake_phrase}' detected! (Confidence: {score:.3f})")
+                        # Clear prediction and feature buffers immediately after detection; keep refractory timer running
+                        if self._model is not None and hasattr(self._model, "reset"):
+                            self._model.reset()
+                        self._audio_buffer.clear()
                         break
-
-                detected = score >= self._confidence_threshold
-                if detected:
-                    self._last_trigger_time = now
-                    logger.info(f"Wake word '{self._wake_phrase}' detected! (Confidence: {score:.3f})")
 
                 return WakeWordResult(
                     detected=detected,
-                    confidence=score,
+                    confidence=last_score,
                     wake_phrase=self._wake_phrase,
                 )
 
@@ -222,6 +254,10 @@ class MockWakeWordDetector(BaseWakeWord):
 
     def is_model_downloaded(self) -> bool:
         return True
+
+    def clear_buffers(self) -> None:
+        """Clears simulated score without resetting refractory timer."""
+        self._simulated_score = 0.0
 
     def reset(self) -> None:
         self._last_trigger_time = 0.0

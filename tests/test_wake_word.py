@@ -158,6 +158,51 @@ def test_real_openwakeword_model_inference() -> bool:
     return True
 
 
+def test_ghost_wake_prevention_after_detection() -> bool:
+    """
+    Verifies that feeding a detection, then silence in 480-sample frames,
+    does not cause a second (ghost) wake-word detection.
+    """
+    print("-> [Unit Test] Verifying ghost wake-up prevention after detection...")
+    refractory_sec = 0.1
+    detector = OpenWakeWordDetector(
+        confidence_threshold=0.70,
+        refractory_period_seconds=refractory_sec,
+    )
+    assert detector.is_available() is True
+    assert detector.is_model_downloaded() is True
+
+    # 1. Trigger a detection using mocked high score output from predict
+    detector._ensure_model_loaded()
+
+    from unittest.mock import patch
+    detection_frame = b"\x00" * 2560  # 1280 samples
+    with patch.object(detector._model, "predict", return_value={"hey_jarvis_v0.1": 0.984}):
+        det_result = detector.process_frame(detection_frame)
+
+    assert det_result.detected is True, f"Expected detection=True, got {det_result.detected}"
+    assert det_result.confidence == 0.984
+
+    # Verify that model prediction buffer was cleared right after detection
+    assert len(detector._model.prediction_buffer.get("hey_jarvis_v0.1", [])) == 0, (
+        "Model prediction buffer must be cleared right after detection"
+    )
+
+    # Wait past refractory lockout window so subsequent frames are actually evaluated
+    time.sleep(refractory_sec + 0.05)
+
+    # 2. Feed silence in 480-sample frames (480 samples * 2 bytes = 960 bytes, matching AudioCapture chunk size)
+    frame_480 = b"\x00" * 960
+    for frame_idx in range(12):  # 12 frames * 30ms = 360ms of silence (multiple 1280-sample cycles)
+        res = detector.process_frame(frame_480)
+        assert res.detected is False, (
+            f"Ghost wake-up detected on frame {frame_idx}! Confidence: {res.confidence}"
+        )
+
+    print("   [PASS] Ghost wake-up prevention verified: Detection followed by 480-sample silence caused no second detection.")
+    return True
+
+
 def run_live_wake_word_demo() -> None:
     """Live interactive microphone test listening for 'Hey Jarvis'."""
     from jarvis.audio.player import AudioPlayer
@@ -208,6 +253,7 @@ def run_all_tests() -> bool:
         test_activation_chime_generation,
         test_model_download_guard,
         test_real_openwakeword_model_inference,
+        test_ghost_wake_prevention_after_detection,
     ]
 
     all_passed = True

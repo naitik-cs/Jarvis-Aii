@@ -120,6 +120,26 @@ class AssistantOrchestrator:
             except Exception as e:
                 logger.debug(f"Error in on_state_change observer: {e}")
 
+        if new_state == AssistantState.IDLE:
+            self._drain_audio_and_clear_wake_buffers()
+
+    def _drain_audio_and_clear_wake_buffers(self) -> None:
+        """Empties the audio queue and clears wake model buffers on entering IDLE."""
+        while not self._audio_queue.empty():
+            try:
+                self._audio_queue.get_nowait()
+            except queue.Empty:
+                break
+
+        if hasattr(self.wake_detector, "clear_buffers"):
+            self.wake_detector.clear_buffers()
+        elif hasattr(self.wake_detector, "reset"):
+            self.wake_detector.reset()
+
+        if hasattr(self.wake_detector, "_model") and self.wake_detector._model is not None:
+            if hasattr(self.wake_detector._model, "reset"):
+                self.wake_detector._model.reset()
+
     def _audio_listener_callback(self, frame: bytes) -> None:
         """Subscribed listener callback receiving PCM frames from AudioCapture."""
         if not self._is_running:
@@ -142,6 +162,7 @@ class AssistantOrchestrator:
         logger.info("Starting JARVIS Assistant Orchestrator...")
         self._is_running = True
         self.set_state(AssistantState.IDLE)
+        self._drain_audio_and_clear_wake_buffers()
 
         # Connect audio listener
         self.capture.add_listener(self._audio_listener_callback)
